@@ -125,18 +125,22 @@ export function classifyDomainAuthenticity(hostname: string): {
 } {
   const host = hostname.toLowerCase();
 
-  // Tier 1: Educational (.edu, .ac.uk, .edu.ng, etc.) & Government (.gov, .gov.uk, .gov.ng, .europa.eu)
+  // Tier 1: Educational (.edu, .ac.uk, .edu.ng, etc.) & Government (.gov, .gov.uk, .gov.ng, .europa.eu) & Intergovernmental (.int, CERN, etc.)
   if (
     host.endsWith('.edu') ||
     host.endsWith('.ac.uk') ||
     host.endsWith('.edu.ng') ||
+    host.endsWith('.edu.au') ||
     host.endsWith('.gov') ||
     host.endsWith('.gov.uk') ||
     host.endsWith('.gov.ng') ||
     host.endsWith('.europa.eu') ||
     host.endsWith('.un.org') ||
     host.endsWith('.cern') ||
-    host.endsWith('.who.int')
+    host === 'cern.ch' ||
+    host.endsWith('.cern.ch') ||
+    host.endsWith('.who.int') ||
+    host.endsWith('.int')
   ) {
     return {
       tier: 'TIER_1_OFFICIAL_INSTITUTION',
@@ -281,8 +285,22 @@ export function inspectPageContent(
 
   // Check if page describes a specific position
   if (!dossier.isSpecificOpportunity) {
-    const hasJobOrFellowshipKeywords = /(internship|fellowship|scholarship|software engineer|developer|research assistant|grant)/i.test(pageTitle + ' ' + pageDescription);
-    dossier.isSpecificOpportunity = hasJobOrFellowshipKeywords && cleanBodyText.length > 200;
+    let pathname = '/';
+    try {
+      pathname = new URL(targetUrl).pathname.toLowerCase();
+    } catch {}
+    const isRootOrPortalHome = pathname === '/' || pathname === '' || pathname === '/index.html' || pathname === '/home';
+
+    if (isRootOrPortalHome) {
+      dossier.isSpecificOpportunity = false;
+      notes.push('Target URL is a general organization homepage; does not verify a specific application cycle');
+    } else {
+      const hasJobOrFellowshipKeywords = /(internship|fellowship|scholarship|software engineer|developer|research assistant|grant)/i.test(pageTitle + ' ' + pageDescription);
+      const hasApplicationForm = $('form').length > 0 || $('input[type="email"]').length > 0 || $('input[type="file"]').length > 0 || $('button[type="submit"]').length > 0;
+      const isAtsJobPath = domainClassification.tier === 'TIER_1_5_AUTHORITATIVE_ATS' && (pathname.includes('/jobs') || pathname.includes('/apply') || pathname.includes('/careers'));
+
+      dossier.isSpecificOpportunity = isAtsJobPath || (hasJobOrFellowshipKeywords && (cleanBodyText.length > 100 || hasApplicationForm));
+    }
   }
 
   const lowerText = cleanBodyText.toLowerCase();
@@ -318,9 +336,17 @@ export function inspectPageContent(
     } else {
       // Check active open signals
       const hasApplyAction = /<form/i.test(html) || /(apply now|submit application|start application)/i.test(cleanBodyText);
-      if (hasApplyAction && domainClassification.isAuthentic) {
+      if (hasApplyAction && domainClassification.isAuthentic && dossier.isSpecificOpportunity) {
         dossier.lifecycleStatus = 'CONFIRMED_OPEN';
-        dossier.statusConfidence = 'MODERATE'; // Moderate because button alone does not guarantee backend accepts submissions
+        dossier.statusConfidence = 'MODERATE';
+        const applyMatch = /(apply now|submit application|start application)/i.exec(cleanBodyText);
+        dossier.statusEvidence = {
+          claim: 'Active apply action verified on specific opportunity page',
+          evidenceSnippet: applyMatch
+            ? cleanBodyText.slice(Math.max(0, applyMatch.index - 50), Math.min(cleanBodyText.length, applyMatch.index + 100))
+            : 'Active apply action detected on authentic page',
+          sourceUrl: targetUrl,
+        };
         notes.push('Active application action detected on authoritative domain');
       } else {
         dossier.lifecycleStatus = 'UNCONFIRMED_STATUS';

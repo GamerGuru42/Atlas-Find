@@ -6,13 +6,14 @@
  * and routes inquiries efficiently.
  */
 
-import { parseNaturalLanguageSearch, type StructuredDiscoveryQuery } from './discoveryAgent.ts';
+import { parseNaturalLanguageSearch, buildLiveOpportunitySearchQuery, type StructuredDiscoveryQuery } from './discoveryAgent.ts';
 import { explainOpportunityEligibility } from './eligibilityAgent.ts';
 import { researchOpportunityBackground } from './researchAgent.ts';
 import { generateApplicationStrategy } from './applicationStrategistAgent.ts';
 import { reviewApplicationDraft } from './writingAssistantAgent.ts';
 import { assessOpportunityDeadlineHealth } from './monitoringAgent.ts';
-import type { CandidateProfile, EvaluatedOpportunity } from '../matching/engine.ts';
+import type { CandidateProfile } from '../matching/engine.ts';
+import type { GateVerifiedOpportunity, ProvenanceClassification } from '../search/verificationGate.ts';
 
 export type UserIntent =
   | 'GREETING'
@@ -181,17 +182,9 @@ export function classifyIntent(prompt: string, history: MessageHistoryItem[] = [
 export interface OrchestrationContext {
   userName?: string;
   profile?: CandidateProfile;
-  verifiedOpportunities: (EvaluatedOpportunity & {
-    provenance?: string;
-    lifecycleStatus?: string;
-    sourceAuthenticityTier?: string;
-    isNigerianUndergradEligible?: boolean | string;
-    sourceDomain?: string;
-    degreeLevel?: string | string[];
-    eligibleCountries?: string[];
-    evidenceSnippet?: string;
-  })[];
+  verifiedOpportunities: (GateVerifiedOpportunity | any)[];
   liveSearchConfigured?: boolean;
+  liveSearchStatus?: 'ACTIVE' | 'LIVE_SEARCH_UNAVAILABLE' | 'FAILED' | 'TIMEOUT';
 }
 
 export function buildAgentInstructionPrompt(
@@ -302,16 +295,29 @@ export function buildAgentInstructionPrompt(
         context.verifiedOpportunities
           .map(
             (o) =>
-              `- [PROVENANCE: ${o.provenance || 'CURATED_DATABASE'}] ID: ${o.id} | ${o.title} (${o.hostCountry || 'Global'}) | Sponsor: ${o.sponsor} | Lifecycle: ${o.lifecycleStatus || 'OPEN'} | Deadline: ${
-                o.deadline ? (typeof o.deadline === 'string' ? o.deadline : new Date(o.deadline).toISOString().split('T')[0]) : 'Rolling / Open'
-              } | Apply URL: ${o.applyUrl || 'N/A'} | Source: ${o.sourceDomain || 'Official'} | Degree: ${Array.isArray(o.degreeLevel) ? o.degreeLevel.join(', ') : o.degreeLevel || 'All'} | Eligible: ${Array.isArray(o.eligibleCountries) ? o.eligibleCountries.join(', ') : o.eligibleCountries || 'All'}`
+              `- [PROVENANCE: ${o.provenance || 'DATABASE_ARCHIVAL'}] ID: ${o.id} | ${o.title} | Sponsor: ${o.sponsor} | Backend Status: ${o.displayStatus || o.lifecycleStatus || 'UNCONFIRMED_STATUS'} | Deadline: ${
+                o.deadline || 'Unconfirmed'
+              } | Apply URL: ${o.applyUrl || 'N/A'} | Source: ${o.sourceDomain || 'Official'} (${o.sourceAuthenticityTier || 'TIER_3_AGGREGATOR'}) | Officially Verified: ${o.isOfficiallyVerified ? 'YES (Live Evidence Backed)' : 'NO (Unverified / Archival)'}${o.archivalNotice ? ` | Notice: ${o.archivalNotice}` : ''}`
           )
           .join('\n')
       : '';
 
-  const liveSearchDirective = context.liveSearchConfigured === false
-    ? `\nLIVE SEARCH STATUS: External web search provider (Tavily) is currently not configured with an API key. Ground all recommendations strictly in the verified curated database records above. If the user explicitly asks why live web search was not run, explain transparently that external live web discovery requires configuring TAVILY_API_KEY in environment variables.`
-    : `\nLIVE SEARCH STATUS: Live web discovery engine is active. Live discoveries are tagged with [PROVENANCE: LIVE_WEB] and verified for authenticity.`;
+  const isLiveSearchUnavailable = context.liveSearchStatus === 'LIVE_SEARCH_UNAVAILABLE' || context.liveSearchConfigured === false;
+
+  const liveSearchDirective = isLiveSearchUnavailable
+    ? `\nLIVE SEARCH STATUS: LIVE_SEARCH_UNAVAILABLE (Search API credentials not configured in this environment).
+CRITICAL PROVENANCE & SEARCH LIMITATION RULES:
+1. Live web discovery is UNAVAILABLE because external search provider credentials (TAVILY_API_KEY) are not configured.
+2. In your response to any opportunity search inquiry, you MUST inform the user upfront in your opening remarks:
+   "Live web discovery is currently unavailable because external search provider credentials are not configured in this environment. I cannot search the live internet for newly opened 2027 opportunities."
+3. You MUST NOT claim or imply that a live web search was performed, and you MUST NOT invent or hallucinate opportunities or future deadlines.
+4. Any opportunities presented from the list above are from AtlasFind's historical catalog ([PROVENANCE: DATABASE_ARCHIVAL]). Their current application windows and deadlines have NOT been verified against live organizer pages.
+5. You MUST NEVER present a historical database record as "CONFIRMED OPEN" or currently accepting applications.
+6. Clearly advise the user that current deadlines and cycle statuses are unconfirmed, recommend checking official portals directly, and offer to browse historical catalog entries or help them prepare application materials.`
+    : `\nLIVE SEARCH STATUS: ACTIVE.
+- Opportunities tagged with [PROVENANCE: LIVE_VERIFIED] have been fetched and confirmed against live organizer pages.
+- Opportunities tagged with [PROVENANCE: DATABASE_ARCHIVAL] are from our historical catalog and are unverified for the current cycle.
+- Opportunities tagged with [PROVENANCE: UNVERIFIED] could not be verified on live pages.`;
 
   return `
 You are Atlas, the intelligent, perceptive AI research partner inside AtlasFind.
