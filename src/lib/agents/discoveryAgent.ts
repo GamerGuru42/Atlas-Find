@@ -134,3 +134,62 @@ export function parseNaturalLanguageSearch(prompt: string): StructuredDiscoveryQ
   return query;
 }
 
+/**
+ * Builds an optimized query string for external live search engines (Tavily).
+ * Removes conversational stop words, targets authoritative ATS/careers portals,
+ * and incorporates timing constraints (e.g. "January 2027").
+ */
+export function buildLiveOpportunitySearchQuery(
+  prompt: string,
+  structuredQuery?: StructuredDiscoveryQuery
+): string {
+  const query = structuredQuery || parseNaturalLanguageSearch(prompt);
+  const text = prompt.toLowerCase();
+
+  const terms: string[] = [];
+
+  // 1. Roles / Disciplines
+  if (query.disciplines && query.disciplines.length > 0) {
+    terms.push(`"${query.disciplines[0]}"`);
+  } else if (text.includes('software engineering') || text.includes('swe')) {
+    terms.push('"software engineering"');
+  } else if (text.includes('computer science')) {
+    terms.push('"computer science"');
+  } else if (text.includes('data science')) {
+    terms.push('"data science"');
+  }
+
+  // 2. Opportunity Type
+  if (query.types && query.types.length > 0) {
+    terms.push(query.types[0].toLowerCase());
+  } else if (text.includes('internship') || text.includes('intern')) {
+    terms.push('internship');
+  } else if (text.includes('fellowship')) {
+    terms.push('fellowship');
+  } else if (text.includes('scholarship')) {
+    terms.push('scholarship');
+  }
+
+  // 3. Timing / Intake constraints
+  if (text.includes('january 2027') || text.includes('jan 2027') || text.includes('winter 2027')) {
+    terms.push('"January 2027" OR "Winter 2027"');
+  } else if (text.includes('2027')) {
+    terms.push('2027');
+  }
+
+  // 4. Remote / Location constraints
+  if (text.includes('remote')) {
+    terms.push('remote');
+  } else if (text.includes('international')) {
+    terms.push('international');
+  } else if (query.hostCountries && query.hostCountries.length > 0) {
+    terms.push(`"${query.hostCountries[0]}"`);
+  }
+
+  // 5. Authoritative hiring context
+  terms.push('(careers OR jobs OR apply OR "student opportunities")');
+
+  return terms.join(' ');
+}
+
+

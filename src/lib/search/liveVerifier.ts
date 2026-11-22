@@ -1,0 +1,500 @@
+/**
+ * Multi-Dimensional Live Opportunity & Source Verification Engine
+ *
+ * Grounded verification principles:
+ * - Distinguishes provenance ('CURATED_DATABASE' vs 'LIVE_WEB')
+ * - Evaluates source authenticity (Tier 1 Institutional, Tier 1.5 Authoritative ATS, Tier 3 Aggregator)
+ * - Evaluates opportunity authenticity (JobPosting / specific listing vs generic landing / soft-404)
+ * - Rejects HTTP 200 as proof of open status (inspects DOM for closed signals, expired notices)
+ * - Distinguishes programme start dates from application deadlines
+ * - Does not assume unknown deadlines are 'rolling' unless explicitly stated
+ * - Retains supporting evidence snippets and source URLs for every claim
+ */
+
+import * as cheerio from 'cheerio';
+import { safeOutboundFetch, normalizeOpportunityUrl } from './urlSecurity.ts';
+
+export type ProvenanceType = 'CURATED_DATABASE' | 'LIVE_WEB' | 'COMMUNITY_SUBMISSION';
+
+export type SourceAuthenticityTier =
+  | 'TIER_1_OFFICIAL_INSTITUTION'  // Direct .edu, .gov, or verified employer domain (e.g. careers.google.com, chevening.org)
+  | 'TIER_1_5_AUTHORITATIVE_ATS'   // Legitimate ATS (Greenhouse, Workday, Lever, Ashby, SmartRecruiters, Taleo, iCIMS)
+  | 'TIER_2_RECOGNIZED_PORTAL'     // Recognized education/internship network (Handshake, LinkedIn, Idealist)
+  | 'TIER_3_AGGREGATOR'            // Third-party aggregators (scraped boards)
+  | 'UNTRUSTED_UNKNOWN';
+
+export type ApplicationLifecycleStatus =
+  | 'CONFIRMED_OPEN'
+  | 'CLOSING_SOON'
+  | 'APPLICATIONS_UPCOMING'
+  | 'CONFIRMED_CLOSED'
+  | 'UNCONFIRMED_STATUS';
+
+export type VerificationConfidence = 'CONFIRMED' | 'HIGH_CONFIDENCE' | 'MODERATE' | 'UNCONFIRMED';
+
+export interface VerificationEvidence {
+  claim: string;
+  evidenceSnippet: string;
+  sourceUrl: string;
+}
+
+export interface VerifiedOpportunityDossier {
+  rawUrl: string;
+  canonicalUrl: string;
+  provenance: ProvenanceType;
+  sourceDomain: string;
+  sourceAuthenticityTier: SourceAuthenticityTier;
+  isAuthenticSource: boolean;
+
+  // Opportunity authenticity
+  opportunityTitle?: string;
+  sponsoringOrganization?: string;
+  isSpecificOpportunity: boolean; // False if generic portal or soft-404
+
+  // Application lifecycle & status
+  lifecycleStatus: ApplicationLifecycleStatus;
+  statusConfidence: VerificationConfidence;
+  statusEvidence?: VerificationEvidence;
+
+  // Deadlines & Dates (strictly separated)
+  applicationDeadline?: string | null; // ISO YYYY-MM-DD or null
+  deadlineConfidence: VerificationConfidence;
+  isExplicitlyRolling: boolean;        // True ONLY if page explicitly states 'rolling'
+  deadlineEvidence?: VerificationEvidence;
+
+  programmeStartDate?: string | null;  // e.g. "2027-01-01" or "January 2027"
+  startDateConfidence: VerificationConfidence;
+  startDateEvidence?: VerificationEvidence;
+
+  applicationOpeningDate?: string | null;
+
+  // Eligibility & Funding
+  degreeLevels: string[];
+  eligibleNationalities: string[];
+  isNigerianUndergradEligible: boolean | 'UNCONFIRMED';
+  eligibilityConfidence: VerificationConfidence;
+  eligibilityEvidence?: VerificationEvidence;
+
+  isPaid?: boolean | null;
+  fundingDetails?: string | null;
+  fundingConfidence: VerificationConfidence;
+
+  // Audit metadata
+  verifiedAt: string;
+  verificationNotes: string[];
+}
+
+// -----------------------------------------------------------------------------
+// Domain Classification Rules
+// -----------------------------------------------------------------------------
+
+const AUTHORITATIVE_ATS_DOMAINS = [
+  'greenhouse.io',
+  'boards.greenhouse.io',
+  'job-boards.greenhouse.io',
+  'myworkdayjobs.com',
+  'workday.com',
+  'jobs.lever.co',
+  'lever.co',
+  'ashbyhq.com',
+  'jobs.ashbyhq.com',
+  'smartrecruiters.com',
+  'careers.smartrecruiters.com',
+  'taleo.net',
+  'icims.com',
+  'jobvite.com',
+];
+
+const KNOWN_AGGREGATORS = [
+  'internshala.com',
+  'opportunitydesk.org',
+  'opportunitiesforafricans.com',
+  'afterschoolafrica.com',
+  'scholars4dev.com',
+  'internships.com',
+  'chegg.com',
+  'wayup.com',
+  'indeed.com',
+  'ziprecruiter.com',
+];
+
+export function classifyDomainAuthenticity(hostname: string): {
+  tier: SourceAuthenticityTier;
+  isAuthentic: boolean;
+  category: string;
+} {
+  const host = hostname.toLowerCase();
+
+  // Tier 1: Educational (.edu, .ac.uk, .edu.ng, etc.) & Government (.gov, .gov.uk, .gov.ng, .europa.eu)
+  if (
+    host.endsWith('.edu') ||
+    host.endsWith('.ac.uk') ||
+    host.endsWith('.edu.ng') ||
+    host.endsWith('.gov') ||
+    host.endsWith('.gov.uk') ||
+    host.endsWith('.gov.ng') ||
+    host.endsWith('.europa.eu') ||
+    host.endsWith('.un.org') ||
+    host.endsWith('.cern') ||
+    host.endsWith('.who.int')
+  ) {
+    return {
+      tier: 'TIER_1_OFFICIAL_INSTITUTION',
+      isAuthentic: true,
+      category: 'Official Educational / Government / Intergovernmental Domain',
+    };
+  }
+
+  // Tier 1.5: Authoritative ATS systems
+  for (const ats of AUTHORITATIVE_ATS_DOMAINS) {
+    if (host === ats || host.endsWith('.' + ats)) {
+      return {
+        tier: 'TIER_1_5_AUTHORITATIVE_ATS',
+        isAuthentic: true,
+        category: 'Recognized Enterprise Applicant Tracking System (ATS)',
+      };
+    }
+  }
+
+  // Tier 3: Third-party aggregators
+  for (const agg of KNOWN_AGGREGATORS) {
+    if (host === agg || host.endsWith('.' + agg)) {
+      return {
+        tier: 'TIER_3_AGGREGATOR',
+        isAuthentic: false,
+        category: 'Third-Party Opportunity Aggregator (Secondary Listing)',
+      };
+    }
+  }
+
+  // Check known major employer career domains
+  if (
+    host.includes('careers.') ||
+    host.includes('jobs.') ||
+    host.includes('buildyourfuture.withgoogle.com') ||
+    host.includes('summerofcode.withgoogle.com') ||
+    host.includes('metacareers.com') ||
+    host.includes('chevening.org') ||
+    host.includes('rhodeshouse.ox.ac.uk') ||
+    host.includes('fulbrightprogram.org') ||
+    host.includes('daad.de') ||
+    host.includes('gatescambridge.org')
+  ) {
+    return {
+      tier: 'TIER_1_OFFICIAL_INSTITUTION',
+      isAuthentic: true,
+      category: 'Official Verified Career / Fellowship Portal',
+    };
+  }
+
+  return {
+    tier: 'UNTRUSTED_UNKNOWN',
+    isAuthentic: false,
+    category: 'Unverified Web Domain',
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Content Extraction & Semantic Page Analysis Engine
+// -----------------------------------------------------------------------------
+
+/**
+ * Inspects raw HTML page content to extract structured opportunity claims,
+ * evaluate application status, identify deadlines and start dates, and verify
+ * eligibility and funding with strict evidence retention.
+ */
+export function inspectPageContent(
+  html: string,
+  targetUrl: string,
+  provenance: ProvenanceType = 'LIVE_WEB'
+): VerifiedOpportunityDossier {
+  const normalized = normalizeOpportunityUrl(targetUrl);
+  const domainClassification = classifyDomainAuthenticity(normalized.hostname);
+  const notes: string[] = [];
+
+  const dossier: VerifiedOpportunityDossier = {
+    rawUrl: normalized.rawUrl,
+    canonicalUrl: normalized.canonicalUrl,
+    provenance,
+    sourceDomain: normalized.hostname,
+    sourceAuthenticityTier: domainClassification.tier,
+    isAuthenticSource: domainClassification.isAuthentic,
+    isSpecificOpportunity: false,
+    lifecycleStatus: 'UNCONFIRMED_STATUS',
+    statusConfidence: 'UNCONFIRMED',
+    deadlineConfidence: 'UNCONFIRMED',
+    isExplicitlyRolling: false,
+    startDateConfidence: 'UNCONFIRMED',
+    degreeLevels: [],
+    eligibleNationalities: [],
+    isNigerianUndergradEligible: 'UNCONFIRMED',
+    eligibilityConfidence: 'UNCONFIRMED',
+    fundingConfidence: 'UNCONFIRMED',
+    verifiedAt: new Date().toISOString(),
+    verificationNotes: notes,
+  };
+
+  if (!html || typeof html !== 'string' || html.trim().length === 0) {
+    notes.push('Empty or unreadable HTML received');
+    return dossier;
+  }
+
+  const $ = cheerio.load(html);
+
+  // 1. Basic Metadata Extraction
+  const pageTitle = $('title').text().trim() || $('meta[property="og:title"]').attr('content') || '';
+  const pageDescription = $('meta[name="description"]').attr('content') || $('meta[property="og:description"]').attr('content') || '';
+  const cleanBodyText = $('body').text().replace(/\s+/g, ' ');
+
+  dossier.opportunityTitle = pageTitle;
+
+  // 2. Structured Data Inspection (JSON-LD schema.org/JobPosting)
+  $('script[type="application/ld+json"]').each((_, elem) => {
+    try {
+      const jsonText = $(elem).html();
+      if (!jsonText) return;
+      const data = JSON.parse(jsonText);
+      const items = Array.isArray(data) ? data : [data];
+
+      for (const item of items) {
+        if (item['@type'] === 'JobPosting') {
+          dossier.isSpecificOpportunity = true;
+          if (item.title) dossier.opportunityTitle = item.title;
+          if (item.hiringOrganization?.name) dossier.sponsoringOrganization = item.hiringOrganization.name;
+          if (item.validThrough) {
+            dossier.applicationDeadline = item.validThrough.split('T')[0];
+            dossier.deadlineConfidence = 'CONFIRMED';
+            dossier.deadlineEvidence = {
+              claim: `Application deadline in JSON-LD schema: ${item.validThrough}`,
+              evidenceSnippet: `schema.org/JobPosting validThrough: ${item.validThrough}`,
+              sourceUrl: targetUrl,
+            };
+          }
+          if (item.jobImmediateStart === false && item.employmentStartDate) {
+            dossier.programmeStartDate = String(item.employmentStartDate);
+            dossier.startDateConfidence = 'CONFIRMED';
+          }
+        }
+      }
+    } catch {}
+  });
+
+  // Check if page describes a specific position
+  if (!dossier.isSpecificOpportunity) {
+    const hasJobOrFellowshipKeywords = /(internship|fellowship|scholarship|software engineer|developer|research assistant|grant)/i.test(pageTitle + ' ' + pageDescription);
+    dossier.isSpecificOpportunity = hasJobOrFellowshipKeywords && cleanBodyText.length > 200;
+  }
+
+  const lowerText = cleanBodyText.toLowerCase();
+
+  // 3. Application Lifecycle Status Verification (Conservative Checks)
+  // Check explicit closed signals first
+  const closedRegex = /(applications? (are|is) (now )?closed|no longer accepting applications?|this (job|position|posting) (has been closed|is closed|is expired|has expired)|deadline has passed)/i;
+  const closedMatch = closedRegex.exec(cleanBodyText);
+
+  if (closedMatch) {
+    dossier.lifecycleStatus = 'CONFIRMED_CLOSED';
+    dossier.statusConfidence = 'CONFIRMED';
+    dossier.statusEvidence = {
+      claim: 'Application closed confirmed on official page',
+      evidenceSnippet: cleanBodyText.slice(Math.max(0, closedMatch.index - 50), Math.min(cleanBodyText.length, closedMatch.index + 100)),
+      sourceUrl: targetUrl,
+    };
+    notes.push('Explicit application closed notice detected in DOM');
+  } else {
+    // Check upcoming signals
+    const upcomingRegex = /(applications? (will )?open (on|in)|upcoming (cycle|intake)|next cycle opens)/i;
+    const upcomingMatch = upcomingRegex.exec(cleanBodyText);
+
+    if (upcomingMatch) {
+      dossier.lifecycleStatus = 'APPLICATIONS_UPCOMING';
+      dossier.statusConfidence = 'HIGH_CONFIDENCE';
+      dossier.statusEvidence = {
+        claim: 'Applications upcoming notice detected',
+        evidenceSnippet: cleanBodyText.slice(Math.max(0, upcomingMatch.index - 50), Math.min(cleanBodyText.length, upcomingMatch.index + 100)),
+        sourceUrl: targetUrl,
+      };
+      notes.push('Applications scheduled for future opening window');
+    } else {
+      // Check active open signals
+      const hasApplyAction = /<form/i.test(html) || /(apply now|submit application|start application)/i.test(cleanBodyText);
+      if (hasApplyAction && domainClassification.isAuthentic) {
+        dossier.lifecycleStatus = 'CONFIRMED_OPEN';
+        dossier.statusConfidence = 'MODERATE'; // Moderate because button alone does not guarantee backend accepts submissions
+        notes.push('Active application action detected on authoritative domain');
+      } else {
+        dossier.lifecycleStatus = 'UNCONFIRMED_STATUS';
+        dossier.statusConfidence = 'UNCONFIRMED';
+        notes.push('Could not conclusively verify whether applications are currently open');
+      }
+    }
+  }
+
+  // 4. Temporal Distinction: Start Date vs Application Deadline
+  // A. Check Rolling Basis (STRICT: must be explicit)
+  if (/(rolling basis|admissions on a rolling|applications reviewed on a rolling)/i.test(cleanBodyText)) {
+    dossier.isExplicitlyRolling = true;
+    notes.push('Page explicitly states evaluation is on a rolling basis');
+  }
+
+  // B. Programme Start Date (e.g. January 2027)
+  const startDateRegex = /(start(?:ing)? (?:date|in|period)?[:\s]+(january|february|march|april|may|june|july|august|september|october|november|december|spring|summer|fall|winter)\s+(\d{4}))/i;
+  const startMatch = startDateRegex.exec(cleanBodyText);
+  if (startMatch) {
+    dossier.programmeStartDate = `${startMatch[2]} ${startMatch[3]}`;
+    dossier.startDateConfidence = 'CONFIRMED';
+    dossier.startDateEvidence = {
+      claim: `Programme start date: ${startMatch[0]}`,
+      evidenceSnippet: cleanBodyText.slice(Math.max(0, startMatch.index - 40), Math.min(cleanBodyText.length, startMatch.index + 80)),
+      sourceUrl: targetUrl,
+    };
+  } else if (/january 2027|winter 2027/i.test(cleanBodyText)) {
+    dossier.programmeStartDate = 'January 2027';
+    dossier.startDateConfidence = 'MODERATE';
+  }
+
+  // C. Application Deadline (if not already found in JSON-LD)
+  if (!dossier.applicationDeadline) {
+    const deadlineRegex = /(deadline|applications? close|closing date)[:\s]+([a-zA-Z]+\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+[a-zA-Z]+\s+\d{4})/i;
+    const deadlineMatch = deadlineRegex.exec(cleanBodyText);
+    if (deadlineMatch) {
+      dossier.applicationDeadline = deadlineMatch[2];
+      dossier.deadlineConfidence = 'HIGH_CONFIDENCE';
+      dossier.deadlineEvidence = {
+        claim: `Application deadline: ${deadlineMatch[2]}`,
+        evidenceSnippet: cleanBodyText.slice(Math.max(0, deadlineMatch.index - 40), Math.min(cleanBodyText.length, deadlineMatch.index + 80)),
+        sourceUrl: targetUrl,
+      };
+    } else {
+      // Conservative rule: Do NOT assume rolling intake when deadline is absent
+      dossier.deadlineConfidence = 'UNCONFIRMED';
+      notes.push('Application deadline not stated on page (marked UNCONFIRMED)');
+    }
+  }
+
+  // 5. Eligibility & Nigerian Undergraduate Assessment
+  if (/undergraduate|bachelor|current student|pursuing a degree/i.test(lowerText)) {
+    dossier.degreeLevels.push('bachelors');
+  }
+  if (/master|msc|postgraduate/i.test(lowerText)) {
+    dossier.degreeLevels.push('masters');
+  }
+  if (/phd|doctoral/i.test(lowerText)) {
+    dossier.degreeLevels.push('phd');
+  }
+
+  // Geographic eligibility
+  if (/nigeria/i.test(lowerText)) {
+    dossier.eligibleNationalities.push('Nigeria');
+  }
+  if (/worldwide|all nationalities|international students|open to all/i.test(lowerText)) {
+    dossier.eligibleNationalities.push('Global');
+  }
+
+  // Nigerian Undergraduate Suitability Synthesis
+  const isOpenGlobally = dossier.eligibleNationalities.includes('Global') || dossier.eligibleNationalities.includes('Nigeria');
+  const isForUndergrad = dossier.degreeLevels.includes('bachelors') || /internship|student/i.test(pageTitle);
+  const isUsOnlyOnsite = /(must be legally authorized to work in the united states without sponsorship|us citizens? only|no visa sponsorship)/i.test(lowerText);
+
+  if (isUsOnlyOnsite) {
+    dossier.isNigerianUndergradEligible = false;
+    notes.push('Location/visa restriction detected: requires US work authorization without sponsorship');
+  } else if (isOpenGlobally && isForUndergrad) {
+    dossier.isNigerianUndergradEligible = true;
+    dossier.eligibilityConfidence = 'HIGH_CONFIDENCE';
+  } else {
+    dossier.isNigerianUndergradEligible = 'UNCONFIRMED';
+  }
+
+  // 6. Funding & Stipend
+  if (/stipend|paid internship|\$|\u00a3|\u20ac|fully funded|tuition/i.test(lowerText)) {
+    dossier.isPaid = true;
+    const stipendRegex = /(stipend of|compensation:|salary:|pay:?|stipend:?)\s*([^.\n]+)/i;
+    const stipendMatch = stipendRegex.exec(cleanBodyText);
+    if (stipendMatch) {
+      dossier.fundingDetails = stipendMatch[0].trim();
+      dossier.fundingConfidence = 'HIGH_CONFIDENCE';
+    } else {
+      dossier.fundingDetails = 'Paid / Funded (Exact figures unconfirmed)';
+      dossier.fundingConfidence = 'MODERATE';
+    }
+  }
+
+  return dossier;
+}
+
+// -----------------------------------------------------------------------------
+// Live URL Verification Coordinator
+// -----------------------------------------------------------------------------
+
+/**
+ * Validates a live opportunity URL end-to-end:
+ * 1. Validates outbound network safety & SSRF
+ * 2. Fetches page with bounded size & timeout
+ * 3. Inspects Cheerio DOM and JSON-LD schema
+ * 4. Returns evidence-grounded verification dossier
+ */
+export async function verifyOpportunityUrl(
+  targetUrl: string,
+  provenance: ProvenanceType = 'LIVE_WEB'
+): Promise<VerifiedOpportunityDossier> {
+  const normalized = normalizeOpportunityUrl(targetUrl);
+  const domainClassification = classifyDomainAuthenticity(normalized.hostname);
+
+  try {
+    const fetchRes = await safeOutboundFetch(normalized.canonicalUrl, {
+      timeoutMs: 5000,
+      maxBytes: 2 * 1024 * 1024,
+      allowHttp: false,
+    });
+
+    if (fetchRes.status >= 400) {
+      return {
+        rawUrl: normalized.rawUrl,
+        canonicalUrl: normalized.canonicalUrl,
+        provenance,
+        sourceDomain: normalized.hostname,
+        sourceAuthenticityTier: domainClassification.tier,
+        isAuthenticSource: domainClassification.isAuthentic,
+        isSpecificOpportunity: false,
+        lifecycleStatus: 'CONFIRMED_CLOSED',
+        statusConfidence: 'HIGH_CONFIDENCE',
+        deadlineConfidence: 'UNCONFIRMED',
+        isExplicitlyRolling: false,
+        startDateConfidence: 'UNCONFIRMED',
+        degreeLevels: [],
+        eligibleNationalities: [],
+        isNigerianUndergradEligible: 'UNCONFIRMED',
+        eligibilityConfidence: 'UNCONFIRMED',
+        fundingConfidence: 'UNCONFIRMED',
+        verifiedAt: new Date().toISOString(),
+        verificationNotes: [`Destination returned HTTP error status: ${fetchRes.status}`],
+      };
+    }
+
+    const dossier = inspectPageContent(fetchRes.text, fetchRes.finalUrl, provenance);
+    return dossier;
+  } catch (err: any) {
+    return {
+      rawUrl: normalized.rawUrl,
+      canonicalUrl: normalized.canonicalUrl,
+      provenance,
+      sourceDomain: normalized.hostname,
+      sourceAuthenticityTier: domainClassification.tier,
+      isAuthenticSource: domainClassification.isAuthentic,
+      isSpecificOpportunity: false,
+      lifecycleStatus: 'UNCONFIRMED_STATUS',
+      statusConfidence: 'UNCONFIRMED',
+      deadlineConfidence: 'UNCONFIRMED',
+      isExplicitlyRolling: false,
+      startDateConfidence: 'UNCONFIRMED',
+      degreeLevels: [],
+      eligibleNationalities: [],
+      isNigerianUndergradEligible: 'UNCONFIRMED',
+      eligibilityConfidence: 'UNCONFIRMED',
+      fundingConfidence: 'UNCONFIRMED',
+      verifiedAt: new Date().toISOString(),
+      verificationNotes: [`Network connection / verification error: ${err.message}`],
+    };
+  }
+}

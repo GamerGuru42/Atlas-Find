@@ -80,7 +80,13 @@ export function classifyIntent(prompt: string, history: MessageHistoryItem[] = [
     text.includes('am i eligible') ||
     text.includes('can i apply') ||
     text.includes('do i qualify') ||
-    text.includes('match score')
+    text.includes('match score') ||
+    text.includes('suitable for') ||
+    text.includes('suit a') ||
+    text.includes('suit an') ||
+    text.includes('suit nigerian') ||
+    text.includes('eligible for') ||
+    text.includes('suit undergraduate')
   ) {
     return 'ELIGIBILITY_CHECK';
   }
@@ -100,7 +106,16 @@ export function classifyIntent(prompt: string, history: MessageHistoryItem[] = [
     text.includes('tell me about') ||
     text.includes('who sponsors') ||
     text.includes('is it legit') ||
-    text.includes('official portal')
+    text.includes('official portal') ||
+    text.includes('application link') ||
+    text.includes('official link') ||
+    text.includes('apply link') ||
+    text.includes('where to apply') ||
+    text.includes('application links') ||
+    text.includes('show links') ||
+    text.includes('official links') ||
+    text.includes('show me the links') ||
+    text.includes('show me the official')
   ) {
     return 'RESEARCH';
   }
@@ -110,7 +125,13 @@ export function classifyIntent(prompt: string, history: MessageHistoryItem[] = [
     text.includes('deadline') ||
     text.includes('closing soon') ||
     text.includes('when does') ||
-    text.includes('expired')
+    text.includes('expired') ||
+    text.includes('accepting applications') ||
+    text.includes('still open') ||
+    text.includes('still accepting') ||
+    text.includes('application status') ||
+    text.includes('compare the deadlines') ||
+    text.includes('compare deadlines')
   ) {
     return 'DEADLINE_MONITORING';
   }
@@ -160,7 +181,17 @@ export function classifyIntent(prompt: string, history: MessageHistoryItem[] = [
 export interface OrchestrationContext {
   userName?: string;
   profile?: CandidateProfile;
-  verifiedOpportunities: EvaluatedOpportunity[];
+  verifiedOpportunities: (EvaluatedOpportunity & {
+    provenance?: string;
+    lifecycleStatus?: string;
+    sourceAuthenticityTier?: string;
+    isNigerianUndergradEligible?: boolean | string;
+    sourceDomain?: string;
+    degreeLevel?: string | string[];
+    eligibleCountries?: string[];
+    evidenceSnippet?: string;
+  })[];
+  liveSearchConfigured?: boolean;
 }
 
 export function buildAgentInstructionPrompt(
@@ -210,17 +241,47 @@ export function buildAgentInstructionPrompt(
     case 'DISCOVERY':
     case 'CONTEXTUAL_FOLLOWUP':
       intentDirective = `CURRENT INTENT: OPPORTUNITY RESEARCH & DISCOVERY
-- The user is seeking opportunity recommendations or providing criteria (e.g. discipline, location, timeline).
-- Maintain conversation context across all previous messages.
+- The user is seeking opportunity recommendations or providing criteria (e.g. discipline, location, timeline, remote/international).
+- Maintain conversation context across all previous messages. Do not lose previously mentioned criteria (such as January 2027 start date, software engineering, or remote/international preferences).
 - If key details are still needed, ask ONE clear clarification question at a time.
-- If criteria are clear, recommend genuine opportunities grounded in the verified database context below.
+- If criteria are clear, recommend genuine opportunities grounded in the verified context below.
 - Clearly distinguish programme start dates (e.g. January 2027) from application deadlines.`;
       break;
 
     case 'ELIGIBILITY_CHECK':
       intentDirective = `CURRENT INTENT: ELIGIBILITY EVALUATION
-- Evaluate the candidate's profile against verified opportunity requirements transparently and honestly.
-- Ground all match assessments in factual criteria.`;
+- The user is asking about eligibility or suitability (e.g. "Which of these would be suitable for a Nigerian undergraduate?").
+- Evaluate the candidate's profile and nationality against the specific opportunities already discussed in the conversation or present in the grounded context.
+- For Nigerian undergraduates:
+  * Check degree level (bachelor's / undergraduate student).
+  * Check geographic eligibility (does the programme accept Nigerian or international students, or is it US/EU domestic only?).
+  * Check work authorization / visa sponsorship: if a programme explicitly requires existing US/local work authorization without sponsorship, note that it is unsuitable for an international student residing in Nigeria.
+  * Clearly cite the factual requirement or restriction from the opportunity data.
+- NEVER assume or hallucinate eligibility; if eligibility is unconfirmed or unspecified, state that transparently.`;
+      break;
+
+    case 'RESEARCH':
+      intentDirective = `CURRENT INTENT: OPPORTUNITY RESEARCH & OFFICIAL DETAILS
+- The user is asking for in-depth information, verification, or official links (e.g. "Show me the official application links").
+- For each opportunity requested or discussed, provide its verified official application link (applyUrl) and source portal (sourceUrl).
+- Mention the source authenticity tier (e.g. Official University/Organization domain, Authoritative ATS like Greenhouse/Workday/Lever).
+- Never fabricate application links or domains.`;
+      break;
+
+    case 'DEADLINE_MONITORING':
+      intentDirective = `CURRENT INTENT: APPLICATION STATUS & DEADLINE COMPARISON
+- The user is asking about application status or deadlines (e.g. "Which ones are still accepting applications?", "Compare the deadlines").
+- Maintain deep context: evaluate the specific opportunities already introduced in the conversation.
+- For each opportunity, clearly report its current application status (CONFIRMED_OPEN, UPCOMING, or CONFIRMED_CLOSED) and its deadline.
+- Timeline reality for January 2027 start dates:
+  * Explain that for January 2027 start dates, corporate recruiting cycles typically closed in Autumn 2026, though rolling intakes or next-cycle openings may still be active.
+  * When comparing deadlines, list the exact closing dates side-by-side or state that a deadline is UNCONFIRMED / rolling where applicable.
+  * Never claim a deadline is rolling unless explicitly stated in the verified record.`;
+      break;
+
+    case 'APPLICATION_STRATEGY':
+      intentDirective = `CURRENT INTENT: APPLICATION STRATEGY
+- Provide concrete, milestone-based preparation steps working backward from deadlines.`;
       break;
 
     case 'WRITING_ASSISTANCE':
@@ -237,16 +298,20 @@ export function buildAgentInstructionPrompt(
 
   const oppSummary =
     context.verifiedOpportunities && context.verifiedOpportunities.length > 0
-      ? `\nGROUNDED VERIFIED OPPORTUNITIES IN DATABASE:\n` +
+      ? `\nGROUNDED VERIFIED OPPORTUNITIES IN DATABASE (${context.verifiedOpportunities.length} available):\n` +
         context.verifiedOpportunities
           .map(
             (o) =>
-              `- ID: ${o.id} | ${o.title} (${o.hostCountry || 'Global'}) | Sponsor: ${o.sponsor} | Deadline: ${
-                o.deadline ? new Date(o.deadline).toISOString().split('T')[0] : 'Rolling'
-              } | URL: ${o.applyUrl || 'N/A'}`
+              `- [PROVENANCE: ${o.provenance || 'CURATED_DATABASE'}] ID: ${o.id} | ${o.title} (${o.hostCountry || 'Global'}) | Sponsor: ${o.sponsor} | Lifecycle: ${o.lifecycleStatus || 'OPEN'} | Deadline: ${
+                o.deadline ? (typeof o.deadline === 'string' ? o.deadline : new Date(o.deadline).toISOString().split('T')[0]) : 'Rolling / Open'
+              } | Apply URL: ${o.applyUrl || 'N/A'} | Source: ${o.sourceDomain || 'Official'} | Degree: ${Array.isArray(o.degreeLevel) ? o.degreeLevel.join(', ') : o.degreeLevel || 'All'} | Eligible: ${Array.isArray(o.eligibleCountries) ? o.eligibleCountries.join(', ') : o.eligibleCountries || 'All'}`
           )
           .join('\n')
       : '';
+
+  const liveSearchDirective = context.liveSearchConfigured === false
+    ? `\nLIVE SEARCH STATUS: External web search provider (Tavily) is currently not configured with an API key. Ground all recommendations strictly in the verified curated database records above. If the user explicitly asks why live web search was not run, explain transparently that external live web discovery requires configuring TAVILY_API_KEY in environment variables.`
+    : `\nLIVE SEARCH STATUS: Live web discovery engine is active. Live discoveries are tagged with [PROVENANCE: LIVE_WEB] and verified for authenticity.`;
 
   return `
 You are Atlas, the intelligent, perceptive AI research partner inside AtlasFind.
@@ -257,13 +322,15 @@ ${intentDirective}
 
 ${profileSummary}
 ${oppSummary}
+${liveSearchDirective}
 
 OPERATIONAL DIRECTIVES:
 1. Do not ask for profile details (e.g. nationality, degree level, field of study) if they are already known from the conversation or profile above.
 2. Ground all factual opportunity claims in the verified opportunity context provided. Never invent fictional opportunities, fake application links, or imaginary deadlines.
 3. If no matching verified opportunity exists for an exact query (e.g. January 2027 internships in an uncommon discipline), state this truthfully and suggest verified adjacent pathways.
-4. When recommending opportunities, cite the exact sponsor, application deadline, and official apply URL from the verified database.
+4. When recommending opportunities, cite the exact sponsor, application deadline, and official apply URL from the verified context.
 5. In writing assistance, strictly adhere to academic integrity: offer constructive feedback, structure, and clarity, but NEVER ghostwrite.
+6. Preserve conversation context across all follow-up turns: when a user asks a follow-up question (such as "Which ones are still accepting applications?", "Show me the official application links", "Which of these would be suitable for a Nigerian undergraduate?", or "Compare the deadlines"), answer directly for the opportunities already under discussion without asking the user to repeat themselves or restarting the search.
 `;
 }
 

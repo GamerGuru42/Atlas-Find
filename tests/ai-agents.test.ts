@@ -8,7 +8,7 @@ import {
   isAIConfigured,
   AI_CONFIG,
 } from '../src/lib/ai/config.ts';
-import { parseNaturalLanguageSearch } from '../src/lib/agents/discoveryAgent.ts';
+import { parseNaturalLanguageSearch, buildLiveOpportunitySearchQuery } from '../src/lib/agents/discoveryAgent.ts';
 import { explainOpportunityEligibility } from '../src/lib/agents/eligibilityAgent.ts';
 import { researchOpportunityBackground } from '../src/lib/agents/researchAgent.ts';
 import { generateApplicationStrategy } from '../src/lib/agents/applicationStrategistAgent.ts';
@@ -53,6 +53,12 @@ test('Agent A (Discovery): Extracts structured queries and January 2027 start da
   assert.strictEqual(query.startDateFrom?.toISOString().slice(0, 10), '2027-01-01');
   assert.strictEqual(query.startDateTo?.toISOString().slice(0, 10), '2027-01-31');
   assert.ok(query.hostCountries?.includes('Switzerland'), 'Should detect Switzerland');
+
+  // Test live search query builder
+  const liveQuery = buildLiveOpportunitySearchQuery("I'm looking for software engineering internships starting in January 2027");
+  assert.ok(liveQuery.toLowerCase().includes('"software engineering"'), 'Must extract software engineering role');
+  assert.ok(liveQuery.toLowerCase().includes('internship'), 'Must extract internship type');
+  assert.ok(liveQuery.toLowerCase().includes('"january 2027"'), 'Must extract January 2027 intake constraint');
 });
 
 // 3. Agent B: Eligibility Assistant
@@ -162,6 +168,12 @@ test('Agent G (Orchestrator): Accurately routes user intents across 7 specializa
   assert.strictEqual(classifyIntent('What is the preparation timeline and strategy for Gates Cambridge?'), 'APPLICATION_STRATEGY');
   assert.strictEqual(classifyIntent('Which opportunities are closing soon or have expired deadlines?'), 'DEADLINE_MONITORING');
   assert.strictEqual(classifyIntent('Hello! How does AtlasFind work?'), 'GENERAL_CONVERSATION');
+
+  // Acceptance Test Multi-Turn Journey Intent Routing
+  assert.strictEqual(classifyIntent('Which ones are still accepting applications?'), 'DEADLINE_MONITORING');
+  assert.strictEqual(classifyIntent('Show me the official application links'), 'RESEARCH');
+  assert.strictEqual(classifyIntent('Which of these would be suitable for a Nigerian undergraduate?'), 'ELIGIBILITY_CHECK');
+  assert.strictEqual(classifyIntent('Compare the deadlines'), 'DEADLINE_MONITORING');
 
   // Conversational intelligence: Pure Greetings
   assert.strictEqual(classifyIntent('Hello'), 'GREETING');

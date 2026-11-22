@@ -6,6 +6,10 @@ import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import { classifyIntent, buildAgentInstructionPrompt } from '@/lib/agents';
 import { evaluateOpportunityLifecycle } from '@/lib/opportunity/lifecycle';
+import { isTavilyConfigured, executeLiveOpportunitySearch } from '@/lib/search/liveSearchProvider';
+import { verifyOpportunityUrl } from '@/lib/search/liveVerifier';
+import { checkOpportunityDeduplication } from '@/lib/search/deduplication';
+import { buildLiveOpportunitySearchQuery } from '@/lib/agents/discoveryAgent';
 
 // Allow streaming responses up to 60 seconds
 export const maxDuration = 60;
@@ -136,6 +140,9 @@ export async function POST(req: Request) {
 
     // Retrieve verified opportunities from database if user is seeking opportunities
     let opportunities: any[] = [];
+    let liveOpportunities: any[] = [];
+    const isTavilyReady = isTavilyConfigured();
+
     if (isResearchIntent) {
       try {
         const activeOpps = await prisma.opportunity.findMany({
@@ -154,6 +161,37 @@ export async function POST(req: Request) {
 
         let contextOpps = [...activeOpps];
         const lowerPrompt = (userPrompt + ' ' + coreMessages.slice(-3).map(m => m.content).join(' ')).toLowerCase();
+
+        // If user is inquiring about internships, software engineering, or STEM,
+        // specifically pull matching opportunities to the front of context
+        if (
+          lowerPrompt.includes('intern') ||
+          lowerPrompt.includes('software') ||
+          lowerPrompt.includes('computer') ||
+          lowerPrompt.includes('swe') ||
+          lowerPrompt.includes('remote')
+        ) {
+          const internshipOpps = await prisma.opportunity.findMany({
+            where: {
+              scamFlag: false,
+              OR: [
+                { type: 'INTERNSHIP' },
+                { title: { contains: 'intern', mode: 'insensitive' } },
+                { title: { contains: 'software', mode: 'insensitive' } },
+                { description: { contains: 'software', mode: 'insensitive' } },
+                { disciplines: { hasSome: ['Computer Science', 'Software Engineering', 'STEM'] } },
+              ],
+            },
+            include: { intakes: true },
+            take: 10,
+          });
+
+          for (const io of internshipOpps) {
+            if (!contextOpps.some(o => o.id === io.id)) {
+              contextOpps.unshift(io);
+            }
+          }
+        }
 
         // If user is inquiring about January 2027 or specific programs that may be closed,
         // also fetch them so the AI can truthfully state whether their deadline has passed
@@ -217,15 +255,19 @@ export async function POST(req: Request) {
         status: opp.verificationStatus,
       });
 
+      const isNigerianEligible =
+        (!opp.eligibleCountries || opp.eligibleCountries.length === 0 || opp.eligibleCountries.includes('Nigeria') || opp.eligibleCountries.includes('Global') || opp.eligibleCountries.includes('All')) &&
+        (!opp.degreeLevel || opp.degreeLevel.length === 0 || opp.degreeLevel.includes('bachelors') || opp.degreeLevel.includes('undergraduate') || opp.degreeLevel.includes('all'));
+
       return {
         id: opp.id,
         title: opp.title,
         type: opp.type,
         sponsor: opp.sponsor,
         hostCountry: opp.hostCountry,
-        eligibleCountries: opp.eligibleCountries,
-        disciplines: opp.disciplines,
-        degreeLevel: opp.degreeLevel,
+        eligibleCountries: opp.eligibleCountries || [],
+        disciplines: opp.disciplines || [],
+        degreeLevel: opp.degreeLevel || [],
         fundingType: opp.fundingType,
         lifecycleStatus: lifecycle.status,
         canApply: lifecycle.canApply,
@@ -243,32 +285,107 @@ export async function POST(req: Request) {
         sourceUrl: opp.sourceUrl,
         sourceDomain: opp.sourceDomain,
         verificationStatus: opp.verificationStatus,
+        provenance: 'CURATED_DATABASE',
+        sourceAuthenticityTier: opp.trustTier === 1 ? 'TIER_1_OFFICIAL_INSTITUTION' : opp.trustTier === 2 ? 'TIER_2_RECOGNIZED_PORTAL' : 'TIER_3_AGGREGATOR',
+        isNigerianUndergradEligible: isNigerianEligible,
         description: opp.description,
         eligibility: opp.eligibility,
       };
     });
 
+    // Live Web Discovery Engine Pipeline (executed when Tavily is configured)
+    if (isResearchIntent) {
+      const lowerPrompt = (userPrompt + ' ' + coreMessages.slice(-3).map(m => m.content).join(' ')).toLowerCase();
+      const shouldAttemptLiveSearch = (
+        lowerPrompt.includes('intern') ||
+        lowerPrompt.includes('2027') ||
+        lowerPrompt.includes('software') ||
+        lowerPrompt.includes('remote') ||
+        lowerPrompt.includes('latest') ||
+        lowerPrompt.includes('live') ||
+        lowerPrompt.includes('search') ||
+        formattedOpportunities.length < 3
+      );
+
+      if (shouldAttemptLiveSearch && isTavilyReady) {
+        try {
+          const liveQuery = buildLiveOpportunitySearchQuery(userPrompt);
+          const liveRes = await executeLiveOpportunitySearch(liveQuery, {
+            searchDepth: 'advanced',
+            maxResults: 4,
+            timeoutMs: 4000,
+          });
+
+          if (liveRes.success && liveRes.results.length > 0) {
+            for (const item of liveRes.results.slice(0, 3)) {
+              const dedup = checkOpportunityDeduplication(item, formattedOpportunities);
+              if (dedup.classification === 'DISTINCT_LIVE_OPPORTUNITY') {
+                try {
+                  const dossier = await verifyOpportunityUrl(item.url, 'LIVE_WEB');
+                  if (dossier.isAuthenticSource && dossier.isSpecificOpportunity) {
+                    liveOpportunities.push({
+                      id: `live_${Buffer.from(dossier.canonicalUrl).toString('base64url').slice(0, 16)}`,
+                      title: dossier.opportunityTitle || item.title,
+                      type: 'INTERNSHIP',
+                      sponsor: dossier.sponsoringOrganization || 'Verified Organization',
+                      hostCountry: 'International / Remote',
+                      eligibleCountries: dossier.eligibleNationalities.length > 0 ? dossier.eligibleNationalities : ['Global'],
+                      disciplines: ['Computer Science', 'Software Engineering'],
+                      degreeLevel: dossier.degreeLevels.length > 0 ? dossier.degreeLevels : ['bachelors'],
+                      fundingType: dossier.isPaid ? 'paid' : 'stipend',
+                      lifecycleStatus: dossier.lifecycleStatus,
+                      canApply: dossier.lifecycleStatus === 'CONFIRMED_OPEN' || dossier.lifecycleStatus === 'CLOSING_SOON',
+                      badgeText: dossier.lifecycleStatus,
+                      formattedDeadline: dossier.applicationDeadline || (dossier.isExplicitlyRolling ? 'Rolling' : 'Unconfirmed'),
+                      deadline: dossier.applicationDeadline || (dossier.isExplicitlyRolling ? 'Rolling' : 'Unconfirmed'),
+                      applyUrl: dossier.canonicalUrl,
+                      sourceUrl: dossier.rawUrl,
+                      sourceDomain: dossier.sourceDomain,
+                      verificationStatus: 'LIVE_WEB_VERIFIED',
+                      provenance: 'LIVE_WEB',
+                      sourceAuthenticityTier: dossier.sourceAuthenticityTier,
+                      isNigerianUndergradEligible: dossier.isNigerianUndergradEligible,
+                      evidenceSnippet: dossier.statusEvidence?.evidenceSnippet || dossier.deadlineEvidence?.evidenceSnippet || '',
+                      description: item.content,
+                      eligibility: dossier.eligibilityEvidence?.evidenceSnippet || '',
+                    });
+                  }
+                } catch (verifyErr) {
+                  console.warn('[Chat API Live Verifier Error]', verifyErr);
+                }
+              }
+            }
+          }
+        } catch (searchErr) {
+          console.warn('[Chat API Live Search Error]', searchErr);
+        }
+      }
+    }
+
+    const allVerifiedOpportunities = [...formattedOpportunities, ...liveOpportunities];
+
     const agentDirective = buildAgentInstructionPrompt(intent, {
       userName,
       profile,
-      verifiedOpportunities: formattedOpportunities as any,
+      verifiedOpportunities: allVerifiedOpportunities as any,
+      liveSearchConfigured: isTavilyReady,
     });
 
     const researchGuidelines = isResearchIntent
       ? `
-# Grounded Database Records
-${formattedOpportunities.length > 0 ? `VERIFIED DATABASE CONTEXT:\n${JSON.stringify(formattedOpportunities, null, 2)}` : 'No active opportunities matched in local database.'}
+# Grounded Opportunity Records
+${allVerifiedOpportunities.length > 0 ? `VERIFIED OPPORTUNITY CONTEXT (${allVerifiedOpportunities.length} opportunities: Curated DB: ${formattedOpportunities.length}, Live Web: ${liveOpportunities.length}):\n${JSON.stringify(allVerifiedOpportunities, null, 2)}` : 'No active opportunities matched in local database.'}
 
 # Opportunity Guidelines
 - **Expert, Evidence-Based Advisor**: Never hallucinate links or deadlines. If recommending an opportunity from the context, use its exact title, sponsor, application deadline, and applyUrl.
 - **Application Deadline & Lifecycle Truthfulness**:
-  - Opportunities marked with \`"lifecycleStatus": "CLOSED"\` have passed their application deadline. NEVER present them as currently open for applications.
+  - Opportunities marked with \`"lifecycleStatus": "CLOSED"\` or \`"CONFIRMED_CLOSED"\` have passed their application deadline. NEVER present them as currently open for applications.
   - If a user inquires about an opportunity whose deadline has passed (e.g. an intake in January 2027 whose application window closed in Autumn 2026), clearly explain that the application period closed on its deadline date, state when the next cycle is expected, and suggest open or upcoming alternatives from the context.
   - Opportunities with \`"lifecycleStatus": "CLOSING_SOON"\` must be flagged with an urgency notice.
-  - Opportunities with \`"lifecycleStatus": "UPCOMING"\` have applications opening on a future date; advise the user to prepare materials in advance.
+  - Opportunities with \`"lifecycleStatus": "UPCOMING"\` or \`"APPLICATIONS_UPCOMING"\` have applications opening on a future date; advise the user to prepare materials in advance.
 - **January 2027 Search Readiness**: If the user is inquiring about January 2027 internships or intakes, clearly distinguish the programme start date (January 2027) from application deadlines (which often fall in Autumn 2026).
 - **Match Explanations**: Clearly explain why the opportunity matches their nationality, degree level, and discipline.
-- **Structured Recommendations**: Whenever you recommend an active opportunity from the database context, append a structured JSON block at the very end of your response for each opportunity:
+- **Structured Recommendations**: Whenever you recommend an active opportunity from the context, append a structured JSON block at the very end of your response for each opportunity:
 :::opportunity
 {
   "id": "OPPORTUNITY_ID",
