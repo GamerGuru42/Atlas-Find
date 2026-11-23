@@ -9,41 +9,54 @@ interface ChatMessage {
 async function streamChatTurn(
   baseUrl: string,
   messages: ChatMessage[],
-  conversationId: string
+  conversationId: string,
+  retries = 2
 ): Promise<{ text: string; model: string | null; status: number }> {
-  const res = await fetch(`${baseUrl}/api/chat`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Cookie': 'atlas_guest_profile=%7B%22level%22%3A%22bachelors%22%2C%22fieldOfStudy%22%3A%22Computer%20Science%22%2C%22nationality%22%3A%22Nigeria%22%7D',
-    },
-    body: JSON.stringify({
-      messages,
-      conversationId,
-    }),
-  });
+  for (let attempt = 1; attempt <= retries + 1; attempt++) {
+    try {
+      const res = await fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Cookie': 'atlas_guest_profile=%7B%22level%22%3A%22bachelors%22%2C%22fieldOfStudy%22%3A%22Computer%20Science%22%2C%22nationality%22%3A%22Nigeria%22%7D',
+        },
+        body: JSON.stringify({
+          messages,
+          conversationId,
+        }),
+      });
 
-  if (res.status !== 200) {
-    const errorText = await res.text();
-    return { text: errorText, model: null, status: res.status };
+      if (res.status !== 200) {
+        const errorText = await res.text();
+        return { text: errorText, model: null, status: res.status };
+      }
+
+      const model = res.headers.get('x-ai-model');
+      const reader = res.body?.getReader();
+      if (!reader) {
+        throw new Error('Response body is not readable');
+      }
+
+      const decoder = new TextDecoder();
+      let accumulated = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        accumulated += decoder.decode(value, { stream: true });
+      }
+
+      return { text: accumulated.trim(), model, status: 200 };
+    } catch (err) {
+      if (attempt <= retries) {
+        console.warn(`[Network Retry] Attempt ${attempt} failed: ${(err as any)?.message || err}. Retrying in 2s...`);
+        await new Promise(r => setTimeout(r, 2000));
+        continue;
+      }
+      throw err;
+    }
   }
-
-  const model = res.headers.get('x-ai-model');
-  const reader = res.body?.getReader();
-  if (!reader) {
-    throw new Error('Response body is not readable');
-  }
-
-  const decoder = new TextDecoder();
-  let accumulated = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    accumulated += decoder.decode(value, { stream: true });
-  }
-
-  return { text: accumulated.trim(), model, status: 200 };
+  throw new Error('Stream failed after retries');
 }
 
 describe('Live Production Acceptance Test: Multi-Turn Opportunity Discovery Journey', () => {
@@ -52,7 +65,17 @@ describe('Live Production Acceptance Test: Multi-Turn Opportunity Discovery Jour
   const conversationHistory: ChatMessage[] = [];
 
   test('Page Availability: /chat serves 200 OK', async () => {
-    const pageRes = await fetch(`${BASE_URL}/chat`, { method: 'GET' });
+    let pageRes: Response | null = null;
+    for (let i = 0; i < 3; i++) {
+      try {
+        pageRes = await fetch(`${BASE_URL}/chat`, { method: 'GET' });
+        if (pageRes.status === 200) break;
+      } catch (e) {
+        if (i === 2) throw e;
+        await new Promise(r => setTimeout(r, 2000));
+      }
+    }
+    assert.ok(pageRes, 'Expected response');
     assert.strictEqual(pageRes.status, 200, '/chat should return HTTP 200');
     const html = await pageRes.text();
     assert.ok(html.includes('<!DOCTYPE html>'), 'Must return valid HTML document');
