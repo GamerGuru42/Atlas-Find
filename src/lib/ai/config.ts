@@ -74,7 +74,7 @@ export const AI_CONFIG = {
     deterministic: 0.2,
   },
   maxTokens: {
-    chat: 3000,
+    chat: 4500,
     summary: 600,
     extraction: 1500,
   },

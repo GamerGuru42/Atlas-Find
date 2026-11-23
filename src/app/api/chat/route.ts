@@ -16,7 +16,10 @@ import {
 import {
   validateDatabaseRecordThroughGate,
   validateLiveDiscoveryThroughGate,
+  classifyEligibilityMatch,
   type GateVerifiedOpportunity,
+  type UserEligibilityConstraints,
+  type ConstraintEvaluation,
 } from '@/lib/search/verificationGate';
 
 // Allow streaming responses up to 60 seconds
@@ -363,6 +366,66 @@ export async function POST(req: Request) {
 
     const allVerifiedOpportunities = [...formattedOpportunities, ...liveOpportunities];
 
+    // Helper to extract user eligibility constraints
+    function parseUserConstraints(prompt: string, history: any[] = []): UserEligibilityConstraints {
+      const combined = (prompt + ' ' + history.slice(-3).map(m => m.content || '').join(' ')).toLowerCase();
+      const promptLower = prompt.toLowerCase();
+
+      const requiresRemote = /(remote|remotely|from home|virtual|work from anywhere)/i.test(promptLower);
+      const mentionsNigeria = /(nigeria|nigerian)/i.test(combined);
+      const studyingInNigeria = /(studying in nigeria|living in nigeria|based in nigeria|from nigeria|in nigeria)/i.test(promptLower);
+      const requiresUndergraduate = /(undergrad|undergraduate|bachelor|current student|studying)/i.test(combined);
+      const mentionsJan2027 = /(january 2027|jan 2027|winter 2027)/i.test(combined);
+
+      return {
+        requiresRemote: requiresRemote ? true : undefined,
+        nationality: mentionsNigeria ? 'Nigeria' : undefined,
+        studyingIn: studyingInNigeria ? 'Nigeria' : undefined,
+        requiresUndergraduate: requiresUndergraduate ? true : undefined,
+        startPeriod: mentionsJan2027 ? 'January 2027' : undefined,
+      };
+    }
+
+    // Server-side constraint matching before presenting opportunities
+    const userConstraints = parseUserConstraints(userPrompt, coreMessages);
+    const hasSpecifiedConstraints = Boolean(
+      userConstraints.requiresRemote ||
+      userConstraints.nationality ||
+      userConstraints.studyingIn ||
+      userConstraints.requiresUndergraduate
+    );
+
+    const evaluatedOpportunities = allVerifiedOpportunities.map(opp => {
+      const evaluation = classifyEligibilityMatch(opp, userConstraints);
+      return { opp, evaluation };
+    });
+
+    const qualifyingOpportunities = evaluatedOpportunities
+      .filter(e => e.evaluation.status === 'QUALIFYING_MATCH')
+      .map(e => e.opp);
+
+    const broaderCatalogue = evaluatedOpportunities
+      .filter(e => e.evaluation.status !== 'QUALIFYING_MATCH')
+      .map(e => ({
+        id: e.opp.id,
+        title: e.opp.title,
+        sponsor: e.opp.sponsor,
+        type: e.opp.type,
+        provenance: e.opp.provenance,
+        isOfficiallyVerified: e.opp.isOfficiallyVerified,
+        lifecycleStatus: e.opp.lifecycleStatus,
+        displayStatus: e.opp.displayStatus,
+        workArrangement: e.opp.workArrangement,
+        workLocation: e.opp.workLocation || 'Unconfirmed',
+        deadline: e.opp.deadline,
+        applyUrl: e.opp.applyUrl,
+        matchStatus: e.evaluation.status,
+        disqualifyingReasons: e.evaluation.disqualifyingReasons,
+        eligibilityReasons: e.evaluation.reasons,
+        archivalNotice: e.opp.archivalNotice,
+        eligibilityEvidence: e.opp.eligibilityEvidence,
+      }));
+
     const agentDirective = buildAgentInstructionPrompt(intent, {
       userName,
       profile,
@@ -371,7 +434,7 @@ export async function POST(req: Request) {
       liveSearchStatus,
     });
 
-    const compactOpportunities = allVerifiedOpportunities.map(opp => ({
+    const compactQualifying = qualifyingOpportunities.map(opp => ({
       id: opp.id,
       title: opp.title,
       sponsor: opp.sponsor,
@@ -380,6 +443,8 @@ export async function POST(req: Request) {
       isOfficiallyVerified: opp.isOfficiallyVerified,
       lifecycleStatus: opp.lifecycleStatus,
       displayStatus: opp.displayStatus,
+      workArrangement: opp.workArrangement,
+      workLocation: opp.workLocation || 'Unconfirmed',
       deadline: opp.deadline,
       deadlineConfidence: opp.deadlineConfidence,
       programmeStartDate: opp.programmeStartDate || 'Unconfirmed',
@@ -400,10 +465,38 @@ export async function POST(req: Request) {
       archivalNotice: opp.archivalNotice,
     }));
 
+    const constraintDirective = (hasSpecifiedConstraints && qualifyingOpportunities.length === 0)
+      ? `
+# CRITICAL BACKEND ENFORCEMENT: ZERO QUALIFYING MATCHES
+- **Active User Constraints**: ${JSON.stringify(userConstraints)}
+- **Server Evaluation Result**: EXACTLY 0 opportunities matched all user requirements.
+- **MANDATORY INSTRUCTION**: You MUST state clearly and prominently in your very first paragraph that NO verified opportunities currently meet all of the user's specific constraints (e.g. fully remote software engineering internships starting in January 2027 that a Nigerian undergraduate studying in Nigeria can apply for).
+- **DO NOT PRESENT NON-MATCHING OPPORTUNITIES AS QUALIFYING**: You must NEVER present any of the vacancies in the Broader Catalogue as qualifying matches.
+- **Broader Catalogue Transparency**: You may discuss the vacancies in the Broader Catalogue strictly as supplementary market context, explaining explicitly why each one DOES NOT qualify:
+  * Notion / Rivian: Hybrid or on-site in California/New York requiring US work authorization without visa sponsorship (e.g. F-1 CPT/OPT); not fully remote from Nigeria.
+  * Amazon ADCI: On-site in Karnataka, India requiring Indian work authorization.
+  * NVIDIA: Summer 2027 on-site in Santa Clara, CA, not January 2027.
+`
+      : '';
+
+    const emptyResultDirective = (allVerifiedOpportunities.length === 0)
+      ? `
+# CRITICAL BACKEND ENFORCEMENT: ZERO SEARCH RESULTS
+- **Search Result**: No opportunities exist in local database or live search matching this query.
+- **MANDATORY INSTRUCTION**: You MUST state plainly and honestly that no qualifying opportunities exist.
+- **ZERO HALLUCINATION RULE**: You MUST NOT invent, fabricate, or manufacture any fellowships, research positions, organizations, or deadlines.
+`
+      : '';
+
     const researchGuidelines = isResearchIntent
       ? `
 # Grounded Opportunity Records
-${compactOpportunities.length > 0 ? `OPPORTUNITY CONTEXT (${compactOpportunities.length} opportunities: Live Verified: ${liveOpportunities.length}, Historical Database Archival: ${formattedOpportunities.length}):\n${JSON.stringify(compactOpportunities, null, 2)}` : 'No active opportunities matched in local database.'}
+${compactQualifying.length > 0 ? `QUALIFYING MATCHES (${compactQualifying.length} opportunities meet all criteria):\n${JSON.stringify(compactQualifying, null, 2)}` : 'QUALIFYING MATCHES: None (0 opportunities met all constraints).'}
+
+${broaderCatalogue.length > 0 ? `BROADER CATALOGUE (${broaderCatalogue.length} opportunities: verified or archival but unsuitable/non-qualifying):\n${JSON.stringify(broaderCatalogue, null, 2)}` : ''}
+
+${constraintDirective}
+${emptyResultDirective}
 
 # Strict Provenance & Backend Verification Rules
 - **Backend-Decided Verification**: You MUST strictly adhere to the backend verification status of each opportunity:
@@ -420,15 +513,13 @@ ${compactOpportunities.length > 0 ? `OPPORTUNITY CONTEXT (${compactOpportunities
 - **Search Status Transparency**: If live web search is unavailable, inform the user honestly right at the start of your response.
 - **Phase 3 Primary-Source Categorization Directives**:
   * When presenting findings to the user, strictly separate:
-    1. **Individual opportunities verified through official sources**: Primary employer or official programme application pages where status and vacancy are confirmed.
-    2. **Individual opportunities found but not verified**: Specific roles or programmes whose current cycle status remains unconfirmed.
+    1. **Qualifying verified opportunities**: Roles that meet all the user's constraints and are verified open.
+    2. **Broader market vacancies**: Specific roles found and verified but unsuitable for the user's constraints (e.g. US/India on-site/hybrid, requiring local work authorization); explain clearly why they do not qualify.
     3. **Aggregator and directory leads**: Secondary aggregators, job boards, or community repositories (e.g. UTern, GitHub); present them strictly as directory leads, not verified vacancies.
     4. **Historical database records**: AtlasFind archival catalog records; explain their historical nature clearly.
     5. **Irrelevant or rejected results**: Proactively explain if search results mention 2027 only as a student graduation cohort (e.g. "Class of 2027") or for Summer 2027, noting that these do not represent January 2027 start dates.
-  * If no individual opportunity currently meets the full verification requirements for January 2027, state this plainly and honestly without manufacturing results.
-- **January 2027 Search Readiness**: If the user is inquiring about January 2027 internships or intakes, clearly distinguish the programme start date (January 2027) from application deadlines (which often fall in Autumn 2026).
-- **Match Explanations**: Clearly explain why the opportunity matches their nationality, degree level, and discipline based on verified data or clearly labeled general guidance.
-- **Structured Recommendations**: Whenever you recommend an active opportunity from the context, append a structured JSON block at the very end of your response for each opportunity:
+  * If no individual opportunity currently meets the full verification requirements, state this plainly and honestly without manufacturing results.
+- **Structured Recommendations**: ONLY recommend active opportunities from the QUALIFYING MATCHES list. If qualifying matches is empty, do NOT emit an :::opportunity block for unsuitable or non-qualifying vacancies:
 :::opportunity
 {
   "id": "OPPORTUNITY_ID",

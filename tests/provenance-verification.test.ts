@@ -23,9 +23,12 @@ import {
   validateDatabaseRecordThroughGate,
   validateLiveDiscoveryThroughGate,
   sanitizeOpportunityOutput,
+  classifyEligibilityMatch,
   type GateVerifiedOpportunity,
   type ProvenanceClassification,
   type GateLifecycleStatus,
+  type UserEligibilityConstraints,
+  type ConstraintEvaluation,
 } from '../src/lib/search/verificationGate.ts';
 
 import {
@@ -421,6 +424,7 @@ describe('AtlasFind Provenance & Backend Verification Enforcement', () => {
         disciplines: [],
         degreeLevel: [],
         isNigerianUndergradEligible: true,
+        workArrangement: 'UNCONFIRMED',
         archivalNotice: 'Retrieved from AtlasFind historical catalog.',
         eligibilityEvidence: {
           status: 'GENERAL_GUIDANCE_UNVERIFIED',
@@ -713,5 +717,222 @@ describe('AtlasFind Provenance & Backend Verification Enforcement', () => {
     const cohortDossier = inspectPageContent(cohortHtml, 'https://boards.greenhouse.io/acme/jobs/222');
     assert.notStrictEqual(cohortDossier.programmeStartDate, 'January 2027', 'Graduation cohort Class of 2027 must NOT be classified as January 2027 start date');
     assert.strictEqual(cohortDossier.startDateConfidence, 'UNCONFIRMED', 'Start date confidence must remain UNCONFIRMED');
+  });
+
+  // Test 15: classifyEligibilityMatch returns NOT_MATCHING for US-hybrid vacancy when user requires remote from Nigeria
+  it('Test 15: classifyEligibilityMatch returns NOT_MATCHING for US-hybrid vacancy when user requires remote from Nigeria', () => {
+    const notionOpportunity: GateVerifiedOpportunity = {
+      id: 'live_notion_winter_2027',
+      title: 'Software Engineer Intern, Mobile (Winter 2027)',
+      sponsor: 'Notion',
+      type: 'INTERNSHIP',
+      provenance: 'LIVE_VERIFIED',
+      isOfficiallyVerified: true,
+      lifecycleStatus: 'CONFIRMED_OPEN',
+      displayStatus: 'Confirmed Open (Verified on Live Page)',
+      deadline: 'Unconfirmed',
+      deadlineConfidence: 'UNCONFIRMED',
+      hasDeadlineEvidence: false,
+      programmeStartDate: 'January 2027',
+      applyUrl: 'https://jobs.ashbyhq.com/notion/2b587e66',
+      sourceUrl: 'https://jobs.ashbyhq.com/notion/2b587e66',
+      sourceDomain: 'jobs.ashbyhq.com',
+      sourceAuthenticityTier: 'TIER_1_5_AUTHORITATIVE_ATS',
+      isSpecificOpportunity: true,
+      eligibleCountries: [],
+      disciplines: ['Computer Science'],
+      degreeLevel: ['bachelors'],
+      isNigerianUndergradEligible: false,
+      workArrangement: 'HYBRID',
+      workLocation: 'San Francisco, CA or New York, NY',
+      eligibilityEvidence: {
+        status: 'EVIDENCE_BACKED',
+        remoteArrangementSnippet: 'This role is hybrid, requiring 3 days a week in-office in SF or NY',
+        workAuthSnippet: 'Must be authorized to work in the United States without company sponsorship',
+        guidanceNotice: 'EVIDENCE BACKED',
+      },
+    };
+
+    const constraints: UserEligibilityConstraints = {
+      requiresRemote: true,
+      nationality: 'Nigeria',
+      studyingIn: 'Nigeria',
+      requiresUndergraduate: true,
+    };
+
+    const evaluation = classifyEligibilityMatch(notionOpportunity, constraints);
+
+    assert.strictEqual(evaluation.status, 'NOT_MATCHING', 'Hybrid US role must NOT match remote Nigerian undergraduate constraints');
+    assert.strictEqual(evaluation.isRemoteMatch, false, 'Remote match must be false for hybrid vacancy');
+    assert.strictEqual(evaluation.isNationalityMatch, false, 'Nationality match must be false for US-only work auth');
+    assert.ok(evaluation.disqualifyingReasons.length >= 2, 'Must provide disqualifying reasons for both remote and work auth');
+    assert.ok(evaluation.disqualifyingReasons.some(r => r.includes('hybrid') || r.includes('in-person')));
+    assert.ok(evaluation.disqualifyingReasons.some(r => r.includes('work authorization') || r.includes('visa sponsorship')));
+  });
+
+  // Test 16: classifyEligibilityMatch returns INSUFFICIENT_EVIDENCE when arrangement and nationality are UNCONFIRMED
+  it('Test 16: classifyEligibilityMatch returns INSUFFICIENT_EVIDENCE when arrangement and nationality are UNCONFIRMED', () => {
+    const unconfirmedOpp: GateVerifiedOpportunity = {
+      id: 'live_unconfirmed_role',
+      title: 'Software Engineer Intern',
+      sponsor: 'Startup Inc',
+      type: 'INTERNSHIP',
+      provenance: 'LIVE_VERIFIED',
+      isOfficiallyVerified: true,
+      lifecycleStatus: 'CONFIRMED_OPEN',
+      displayStatus: 'Confirmed Open',
+      deadline: 'Unconfirmed',
+      deadlineConfidence: 'UNCONFIRMED',
+      hasDeadlineEvidence: false,
+      applyUrl: 'https://startup.com/apply',
+      sourceUrl: 'https://startup.com/apply',
+      sourceDomain: 'startup.com',
+      sourceAuthenticityTier: 'TIER_1_OFFICIAL_INSTITUTION',
+      isSpecificOpportunity: true,
+      eligibleCountries: [],
+      disciplines: [],
+      degreeLevel: ['undergraduate'],
+      isNigerianUndergradEligible: 'UNCONFIRMED',
+      workArrangement: 'UNCONFIRMED',
+      eligibilityEvidence: {
+        status: 'GENERAL_GUIDANCE_UNVERIFIED',
+        guidanceNotice: 'UNVERIFIED',
+      },
+    };
+
+    const constraints: UserEligibilityConstraints = {
+      requiresRemote: true,
+      nationality: 'Nigeria',
+      studyingIn: 'Nigeria',
+      requiresUndergraduate: true,
+    };
+
+    const evaluation = classifyEligibilityMatch(unconfirmedOpp, constraints);
+
+    assert.strictEqual(evaluation.status, 'INSUFFICIENT_EVIDENCE', 'Unconfirmed arrangement and nationality must be INSUFFICIENT_EVIDENCE');
+    assert.strictEqual(evaluation.isRemoteMatch, 'UNCONFIRMED');
+    assert.strictEqual(evaluation.isNationalityMatch, 'UNCONFIRMED');
+    assert.strictEqual(evaluation.isEducationMatch, true);
+    assert.strictEqual(evaluation.disqualifyingReasons.length, 0, 'Should not have disqualifying reasons if not explicitly contradicted');
+  });
+
+  // Test 17: classifyEligibilityMatch returns QUALIFYING_MATCH when all constraints are verified
+  it('Test 17: classifyEligibilityMatch returns QUALIFYING_MATCH when all constraints are verified', () => {
+    const fullyVerifiedRemoteOpp: GateVerifiedOpportunity = {
+      id: 'live_verified_remote',
+      title: 'Remote Software Engineering Intern',
+      sponsor: 'Global Open Source Foundation',
+      type: 'INTERNSHIP',
+      provenance: 'LIVE_VERIFIED',
+      isOfficiallyVerified: true,
+      lifecycleStatus: 'CONFIRMED_OPEN',
+      displayStatus: 'Confirmed Open (Verified on Live Page)',
+      deadline: '2026-12-15',
+      deadlineConfidence: 'CONFIRMED',
+      hasDeadlineEvidence: true,
+      programmeStartDate: 'January 2027',
+      applyUrl: 'https://globalfoundation.org/apply',
+      sourceUrl: 'https://globalfoundation.org/apply',
+      sourceDomain: 'globalfoundation.org',
+      sourceAuthenticityTier: 'TIER_1_OFFICIAL_INSTITUTION',
+      isSpecificOpportunity: true,
+      eligibleCountries: ['Global', 'Nigeria'],
+      disciplines: ['Computer Science'],
+      degreeLevel: ['bachelors', 'undergraduate'],
+      isNigerianUndergradEligible: true,
+      workArrangement: 'REMOTE',
+      eligibilityEvidence: {
+        status: 'EVIDENCE_BACKED',
+        remoteArrangementSnippet: 'This is a 100% remote internship open worldwide',
+        nationalityEvidenceSnippet: 'Open to applicants from any country including Nigeria',
+        degreeEvidenceSnippet: 'Must be enrolled in an undergraduate degree program',
+        guidanceNotice: 'EVIDENCE BACKED',
+      },
+    };
+
+    const constraints: UserEligibilityConstraints = {
+      requiresRemote: true,
+      nationality: 'Nigeria',
+      studyingIn: 'Nigeria',
+      requiresUndergraduate: true,
+    };
+
+    const evaluation = classifyEligibilityMatch(fullyVerifiedRemoteOpp, constraints);
+
+    assert.strictEqual(evaluation.status, 'QUALIFYING_MATCH', 'Should be QUALIFYING_MATCH when all constraints verified');
+    assert.strictEqual(evaluation.isRemoteMatch, true);
+    assert.strictEqual(evaluation.isNationalityMatch, true);
+    assert.strictEqual(evaluation.isEducationMatch, true);
+    assert.strictEqual(evaluation.disqualifyingReasons.length, 0);
+  });
+
+  // Test 18: Database records with empty nationality data return UNCONFIRMED (not true)
+  it('Test 18: Database records with empty nationality data return UNCONFIRMED and yield INSUFFICIENT_EVIDENCE', () => {
+    const rawDbRecord = {
+      id: 'db_opp_empty_nationality',
+      title: 'Historical Engineering Internship',
+      eligibleCountries: [], // Missing / empty nationality restrictions
+      degreeLevel: [], // Missing degree level
+      applyUrl: 'https://example.com/apply',
+    };
+
+    const gateOpp = validateDatabaseRecordThroughGate(rawDbRecord);
+
+    assert.strictEqual(gateOpp.isNigerianUndergradEligible, 'UNCONFIRMED', 'Must NOT infer Nigerian eligibility from absence of restrictions');
+    assert.strictEqual(gateOpp.workArrangement, 'UNCONFIRMED', 'Must not assume work arrangement for archival record');
+
+    const evaluation = classifyEligibilityMatch(gateOpp, {
+      requiresRemote: true,
+      nationality: 'Nigeria',
+    });
+
+    assert.strictEqual(evaluation.status, 'INSUFFICIENT_EVIDENCE', 'Missing evidence must yield INSUFFICIENT_EVIDENCE, never QUALIFYING_MATCH');
+  });
+
+  // Test 19: Disqualify vacancies requiring domestic work auth (US/India) for Nigerian applicants in Nigeria
+  it('Test 19: classifyEligibilityMatch disqualifies vacancies requiring domestic work auth (US/India) without sponsorship', () => {
+    const amazonAdciOpp: GateVerifiedOpportunity = {
+      id: 'live_amazon_adci',
+      title: 'Software Development Engineer Intern (Jan 2027)',
+      sponsor: 'Amazon ADCI',
+      type: 'INTERNSHIP',
+      provenance: 'LIVE_VERIFIED',
+      isOfficiallyVerified: true,
+      lifecycleStatus: 'CONFIRMED_OPEN',
+      displayStatus: 'Confirmed Open',
+      deadline: 'Unconfirmed',
+      deadlineConfidence: 'UNCONFIRMED',
+      hasDeadlineEvidence: false,
+      programmeStartDate: 'January 2027',
+      applyUrl: 'https://amazon.jobs/jobs/10517894',
+      sourceUrl: 'https://amazon.jobs/jobs/10517894',
+      sourceDomain: 'amazon.jobs',
+      sourceAuthenticityTier: 'TIER_1_OFFICIAL_INSTITUTION',
+      isSpecificOpportunity: true,
+      eligibleCountries: ['India'],
+      disciplines: ['Computer Science'],
+      degreeLevel: ['bachelors'],
+      isNigerianUndergradEligible: false,
+      workArrangement: 'ONSITE',
+      workLocation: 'Bengaluru, Karnataka, India',
+      eligibilityEvidence: {
+        status: 'EVIDENCE_BACKED',
+        workAuthSnippet: 'Must be authorized to work in India',
+        remoteArrangementSnippet: 'Onsite in Bengaluru, India',
+        guidanceNotice: 'EVIDENCE BACKED',
+      },
+    };
+
+    const evaluation = classifyEligibilityMatch(amazonAdciOpp, {
+      requiresRemote: true,
+      nationality: 'Nigeria',
+      studyingIn: 'Nigeria',
+    });
+
+    assert.strictEqual(evaluation.status, 'NOT_MATCHING');
+    assert.strictEqual(evaluation.isRemoteMatch, false);
+    assert.strictEqual(evaluation.isNationalityMatch, false);
+    assert.ok(evaluation.disqualifyingReasons.some(r => r.includes('onsite') || r.includes('in-person')));
+    assert.ok(evaluation.disqualifyingReasons.some(r => r.includes('work authorization')));
   });
 });

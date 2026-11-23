@@ -80,6 +80,8 @@ export interface VerifiedOpportunityDossier {
   remoteArrangementEvidence?: VerificationEvidence;
   workAuthEvidence?: VerificationEvidence;
   durationEvidence?: VerificationEvidence;
+  workArrangement?: 'REMOTE' | 'HYBRID' | 'ONSITE' | 'UNCONFIRMED';
+  workLocation?: string;
 
   isPaid?: boolean | null;
   fundingDetails?: string | null;
@@ -320,6 +322,18 @@ export function inspectPageContent(
             dossier.programmeStartDate = String(item.employmentStartDate);
             dossier.startDateConfidence = 'CONFIRMED';
           }
+          if (item.jobLocation) {
+            const addr = item.jobLocation.address;
+            if (typeof addr === 'string') {
+              dossier.workLocation = addr;
+            } else if (addr && typeof addr === 'object') {
+              const parts = [addr.addressLocality, addr.addressRegion, addr.addressCountry].filter(Boolean);
+              if (parts.length > 0) dossier.workLocation = parts.join(', ');
+            }
+          }
+          if (item.jobLocationType === 'TELECOMMUTE') {
+            dossier.workArrangement = 'REMOTE';
+          }
         }
       }
     } catch {}
@@ -499,6 +513,31 @@ export function inspectPageContent(
       sourceUrl: targetUrl,
     };
   }
+
+  // Determine work arrangement (REMOTE, HYBRID, ONSITE, UNCONFIRMED)
+  let detectedArrangement: 'REMOTE' | 'HYBRID' | 'ONSITE' | 'UNCONFIRMED' = dossier.workArrangement || 'UNCONFIRMED';
+  if (detectedArrangement === 'UNCONFIRMED') {
+    if (remoteMatch) {
+      const matched = remoteMatch[0].toLowerCase();
+      if (/hybrid/i.test(matched)) {
+        detectedArrangement = 'HYBRID';
+      } else if (/onsite|in-person|office-based/i.test(matched)) {
+        detectedArrangement = 'ONSITE';
+      } else if (/100% remote|fully remote|virtual internship|work from home/i.test(matched)) {
+        detectedArrangement = 'REMOTE';
+      }
+    }
+    if (detectedArrangement === 'UNCONFIRMED') {
+      if (/hybrid/i.test(cleanBodyText)) {
+        detectedArrangement = 'HYBRID';
+      } else if (/(in-office|in person|on-site|onsite|office-based)/i.test(cleanBodyText) && !/fully remote|100% remote/i.test(cleanBodyText)) {
+        detectedArrangement = 'ONSITE';
+      } else if (/(100% remote|fully remote|virtual internship)/i.test(cleanBodyText)) {
+        detectedArrangement = 'REMOTE';
+      }
+    }
+  }
+  dossier.workArrangement = detectedArrangement;
 
   // Programme Duration extraction
   const durationRegex = /(duration[:\s]+(?:\d+\s*(?:weeks?|months?))|(?:\d+[- ](?:week|month))\s*(?:internship|programme|program|placement)|(?:10|12|16|20|22)\s*weeks?)/i;

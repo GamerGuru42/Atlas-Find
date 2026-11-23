@@ -75,6 +75,8 @@ export interface GateVerifiedOpportunity {
   disciplines: string[];
   degreeLevel: string[];
   isNigerianUndergradEligible: boolean | 'UNCONFIRMED';
+  workArrangement: 'REMOTE' | 'HYBRID' | 'ONSITE' | 'UNCONFIRMED';
+  workLocation?: string;
   evidenceSnippet?: string;
   deadlineEvidenceSnippet?: string;
   archivalNotice?: string;
@@ -96,9 +98,17 @@ export interface GateVerifiedOpportunity {
 export function validateDatabaseRecordThroughGate(dbOpp: any): GateVerifiedOpportunity {
   const norm = normalizeOpportunityUrl(dbOpp.applyUrl || dbOpp.sourceUrl || 'https://unknown.portal');
 
-  const isNigerianEligible =
-    (!dbOpp.eligibleCountries || dbOpp.eligibleCountries.length === 0 || dbOpp.eligibleCountries.includes('Nigeria') || dbOpp.eligibleCountries.includes('Global') || dbOpp.eligibleCountries.includes('All')) &&
-    (!dbOpp.degreeLevel || dbOpp.degreeLevel.length === 0 || dbOpp.degreeLevel.includes('bachelors') || dbOpp.degreeLevel.includes('undergraduate') || dbOpp.degreeLevel.includes('all'));
+  // Conservative rule: NEVER infer Nigerian eligibility from absence of restrictions!
+  // Only explicitly stated Nigeria / Global eligible countries are eligible. If missing/empty, it is UNCONFIRMED.
+  const hasExplicitNigerianEligibility =
+    Boolean(dbOpp.eligibleCountries && Array.isArray(dbOpp.eligibleCountries) && (dbOpp.eligibleCountries.includes('Nigeria') || dbOpp.eligibleCountries.includes('Global') || dbOpp.eligibleCountries.includes('All'))) &&
+    Boolean(dbOpp.degreeLevel && Array.isArray(dbOpp.degreeLevel) && (dbOpp.degreeLevel.includes('bachelors') || dbOpp.degreeLevel.includes('undergraduate') || dbOpp.degreeLevel.includes('all')));
+
+  const isNigerianUndergradEligible: boolean | 'UNCONFIRMED' = hasExplicitNigerianEligibility
+    ? true
+    : (dbOpp.eligibleCountries && dbOpp.eligibleCountries.length > 0 && !dbOpp.eligibleCountries.includes('Nigeria') && !dbOpp.eligibleCountries.includes('Global') && !dbOpp.eligibleCountries.includes('All'))
+    ? false
+    : 'UNCONFIRMED';
 
   const rawDeadline = dbOpp.deadline ? new Date(dbOpp.deadline) : null;
   const isPast = rawDeadline ? rawDeadline.getTime() < Date.now() : false;
@@ -140,7 +150,9 @@ export function validateDatabaseRecordThroughGate(dbOpp: any): GateVerifiedOppor
     eligibleCountries: dbOpp.eligibleCountries || [],
     disciplines: dbOpp.disciplines || [],
     degreeLevel: dbOpp.degreeLevel || [],
-    isNigerianUndergradEligible: isNigerianEligible,
+    isNigerianUndergradEligible,
+    workArrangement: 'UNCONFIRMED',
+    workLocation: dbOpp.location || undefined,
     archivalNotice,
     description: dbOpp.description || '',
     eligibilityNotes: dbOpp.eligibility || '',
@@ -170,6 +182,18 @@ export function validateLiveDiscoveryThroughGate(
   dossier: VerifiedOpportunityDossier
 ): GateVerifiedOpportunity {
   const norm = normalizeOpportunityUrl(candidate.url || dossier.canonicalUrl);
+
+  let workArrangement: 'REMOTE' | 'HYBRID' | 'ONSITE' | 'UNCONFIRMED' = dossier.workArrangement || 'UNCONFIRMED';
+  if (workArrangement === 'UNCONFIRMED' && dossier.remoteArrangementEvidence?.evidenceSnippet) {
+    const snippet = dossier.remoteArrangementEvidence.evidenceSnippet.toLowerCase();
+    if (/hybrid/i.test(snippet)) {
+      workArrangement = 'HYBRID';
+    } else if (/onsite|in-person|office-based/i.test(snippet)) {
+      workArrangement = 'ONSITE';
+    } else if (/100% remote|fully remote|virtual internship|work from home/i.test(snippet)) {
+      workArrangement = 'REMOTE';
+    }
+  }
 
   const hasLiveEligibilityEvidence = Boolean(
     dossier.nationalityEvidence?.evidenceSnippet ||
@@ -217,6 +241,8 @@ export function validateLiveDiscoveryThroughGate(
       disciplines: [],
       degreeLevel: [],
       isNigerianUndergradEligible: 'UNCONFIRMED',
+      workArrangement: 'UNCONFIRMED',
+      workLocation: dossier.workLocation,
       evidenceSnippet: dossier.verificationNotes.join('; '),
       description: candidate.content || '',
       eligibilityEvidence: {
@@ -249,6 +275,8 @@ export function validateLiveDiscoveryThroughGate(
       disciplines: [],
       degreeLevel: dossier.degreeLevels,
       isNigerianUndergradEligible: dossier.isNigerianUndergradEligible,
+      workArrangement,
+      workLocation: dossier.workLocation,
       evidenceSnippet: dossier.statusEvidence?.evidenceSnippet || 'Live page explicitly confirms applications are closed for this cycle.',
       deadlineEvidenceSnippet: dossier.deadlineEvidence?.evidenceSnippet,
       description: candidate.content || '',
@@ -303,6 +331,8 @@ export function validateLiveDiscoveryThroughGate(
       disciplines: [],
       degreeLevel: dossier.degreeLevels,
       isNigerianUndergradEligible: dossier.isNigerianUndergradEligible,
+      workArrangement,
+      workLocation: dossier.workLocation,
       evidenceSnippet: dossier.statusEvidence?.evidenceSnippet,
       deadlineEvidenceSnippet: dossier.deadlineEvidence?.evidenceSnippet,
       description: candidate.content || '',
@@ -332,6 +362,8 @@ export function validateLiveDiscoveryThroughGate(
     disciplines: [],
     degreeLevel: dossier.degreeLevels,
     isNigerianUndergradEligible: dossier.isNigerianUndergradEligible,
+    workArrangement: 'UNCONFIRMED',
+    workLocation: dossier.workLocation,
     evidenceSnippet: dossier.verificationNotes.join('; '),
     description: candidate.content || '',
     eligibilityEvidence,
@@ -361,6 +393,8 @@ export function sanitizeOpportunityOutput(
   isOfficiallyVerified: boolean;
   lifecycleStatus: GateLifecycleStatus;
   displayStatus: string;
+  workArrangement: 'REMOTE' | 'HYBRID' | 'ONSITE' | 'UNCONFIRMED';
+  workLocation?: string;
   archivalNotice?: string;
   eligibilityEvidence?: EligibilityEvidenceDossier;
 } {
@@ -377,6 +411,7 @@ export function sanitizeOpportunityOutput(
       isOfficiallyVerified: false,
       lifecycleStatus: 'UNCONFIRMED_STATUS',
       displayStatus: 'Unverified',
+      workArrangement: 'UNCONFIRMED',
       archivalNotice: 'Opportunity not verified through AtlasFind server verification gate.',
       eligibilityEvidence: {
         status: 'GENERAL_GUIDANCE_UNVERIFIED',
@@ -395,7 +430,156 @@ export function sanitizeOpportunityOutput(
     isOfficiallyVerified: match.isOfficiallyVerified,
     lifecycleStatus: match.lifecycleStatus,
     displayStatus: match.displayStatus,
+    workArrangement: match.workArrangement,
+    workLocation: match.workLocation,
     archivalNotice: match.archivalNotice,
     eligibilityEvidence: match.eligibilityEvidence,
+  };
+}
+
+/**
+ * User eligibility constraints for server-side constraint matching.
+ */
+export interface UserEligibilityConstraints {
+  requiresRemote?: boolean;
+  nationality?: string; // e.g. 'Nigeria'
+  requiresUndergraduate?: boolean;
+  studyingIn?: string; // e.g. 'Nigeria'
+  discipline?: string;
+  startPeriod?: string; // e.g. 'January 2027'
+}
+
+export type ConstraintMatchStatus =
+  | 'QUALIFYING_MATCH'
+  | 'PARTIAL_MATCH'
+  | 'NOT_MATCHING'
+  | 'INSUFFICIENT_EVIDENCE';
+
+export interface ConstraintEvaluation {
+  status: ConstraintMatchStatus;
+  isRemoteMatch: boolean | 'UNCONFIRMED' | 'NOT_APPLICABLE';
+  isNationalityMatch: boolean | 'UNCONFIRMED' | 'NOT_APPLICABLE';
+  isEducationMatch: boolean | 'UNCONFIRMED' | 'NOT_APPLICABLE';
+  reasons: string[];
+  disqualifyingReasons: string[];
+}
+
+/**
+ * Evaluates an opportunity against user-specified constraints on the server side.
+ * Grounded enforcement:
+ * 1. If remote is required and the opportunity is onsite or hybrid -> NOT_MATCHING (disqualified)
+ * 2. If remote is required and work arrangement is UNCONFIRMED -> cannot be QUALIFYING_MATCH
+ * 3. If Nigerian student residing/studying in Nigeria is specified and role requires domestic work auth
+ *    (e.g. US or India) without sponsorship -> NOT_MATCHING (disqualified)
+ * 4. Missing eligibility evidence is strictly treated as UNCONFIRMED (never inferred from absence)
+ * 5. International or global accessibility does NOT imply remote work
+ */
+export function classifyEligibilityMatch(
+  opp: GateVerifiedOpportunity,
+  constraints: UserEligibilityConstraints
+): ConstraintEvaluation {
+  const reasons: string[] = [];
+  const disqualifyingReasons: string[] = [];
+
+  let isRemoteMatch: boolean | 'UNCONFIRMED' | 'NOT_APPLICABLE' = 'NOT_APPLICABLE';
+  let isNationalityMatch: boolean | 'UNCONFIRMED' | 'NOT_APPLICABLE' = 'NOT_APPLICABLE';
+  let isEducationMatch: boolean | 'UNCONFIRMED' | 'NOT_APPLICABLE' = 'NOT_APPLICABLE';
+
+  // 1. Remote constraint check
+  if (constraints.requiresRemote) {
+    if (opp.workArrangement === 'REMOTE') {
+      isRemoteMatch = true;
+      reasons.push('Confirmed fully remote work arrangement.');
+    } else if (opp.workArrangement === 'ONSITE' || opp.workArrangement === 'HYBRID') {
+      isRemoteMatch = false;
+      const locText = opp.workLocation ? ` in ${opp.workLocation}` : '';
+      disqualifyingReasons.push(
+        `Requires in-person participation (${opp.workArrangement.toLowerCase()}${locText}), not remote.`
+      );
+    } else {
+      isRemoteMatch = 'UNCONFIRMED';
+      reasons.push('Remote vs in-person work arrangement is unconfirmed from primary source.');
+    }
+  }
+
+  // 2. Nationality & Geographic studyingIn constraint check
+  if (constraints.nationality || constraints.studyingIn) {
+    const isNigerianReq = constraints.nationality === 'Nigeria' || constraints.studyingIn === 'Nigeria';
+
+    if (isNigerianReq) {
+      const workAuthSnippet = (opp.eligibilityEvidence?.workAuthSnippet || '').toLowerCase();
+      const evidenceSnippet = (opp.evidenceSnippet || '').toLowerCase();
+      const notesSnippet = (opp.eligibilityNotes || '').toLowerCase();
+      const descSnippet = (opp.description || '').toLowerCase();
+      const combined = `${workAuthSnippet} ${evidenceSnippet} ${notesSnippet} ${descSnippet}`;
+
+      // Check domestic work authorization restrictions
+      const hasLocalWorkAuthRestriction =
+        /must be legally authorized to work in the united states|us citizens? only|no visa sponsorship|sponsorship is not available|authorized to work in india|must be authorized to work in/i.test(
+          combined
+        );
+
+      if (opp.isNigerianUndergradEligible === false || hasLocalWorkAuthRestriction) {
+        isNationalityMatch = false;
+        disqualifyingReasons.push(
+          'Requires domestic work authorization (e.g. US or India) without visa sponsorship; Nigerian students residing in Nigeria cannot apply.'
+        );
+      } else if (opp.isNigerianUndergradEligible === true) {
+        isNationalityMatch = true;
+        reasons.push('Confirmed eligible for international / Nigerian applicants.');
+      } else {
+        isNationalityMatch = 'UNCONFIRMED';
+        reasons.push('Eligibility for Nigerian applicants studying in Nigeria is unconfirmed from primary source.');
+      }
+    }
+  }
+
+  // 3. Undergraduate degree level check
+  if (constraints.requiresUndergraduate) {
+    const hasBachelors = opp.degreeLevel.some(d =>
+      /bachelor|undergraduate|all/i.test(d)
+    );
+    if (opp.degreeLevel.length > 0 && !hasBachelors) {
+      isEducationMatch = false;
+      disqualifyingReasons.push('Requires postgraduate degree (Master/PhD) or is not open to undergraduates.');
+    } else if (hasBachelors) {
+      isEducationMatch = true;
+      reasons.push('Open to undergraduate students.');
+    } else {
+      isEducationMatch = 'UNCONFIRMED';
+      reasons.push('Undergraduate eligibility unconfirmed on page.');
+    }
+  }
+
+  // Determine overall status
+  let status: ConstraintMatchStatus;
+  if (disqualifyingReasons.length > 0) {
+    status = 'NOT_MATCHING';
+  } else {
+    const checks = [
+      constraints.requiresRemote ? isRemoteMatch : 'NOT_APPLICABLE',
+      (constraints.nationality || constraints.studyingIn) ? isNationalityMatch : 'NOT_APPLICABLE',
+      constraints.requiresUndergraduate ? isEducationMatch : 'NOT_APPLICABLE',
+    ];
+
+    const activeChecks = checks.filter(c => c !== 'NOT_APPLICABLE');
+    if (activeChecks.length === 0) {
+      status = 'QUALIFYING_MATCH';
+    } else if (activeChecks.every(c => c === true)) {
+      status = 'QUALIFYING_MATCH';
+    } else if (activeChecks.some(c => c === 'UNCONFIRMED') && !activeChecks.includes(false)) {
+      status = 'INSUFFICIENT_EVIDENCE';
+    } else {
+      status = 'PARTIAL_MATCH';
+    }
+  }
+
+  return {
+    status,
+    isRemoteMatch,
+    isNationalityMatch,
+    isEducationMatch,
+    reasons,
+    disqualifyingReasons,
   };
 }
