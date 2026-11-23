@@ -282,20 +282,29 @@ export async function POST(req: Request) {
           console.log(`[Chat API Live Search Result] Success: ${liveRes.success}, Provider: ${liveRes.provider}, Count: ${liveRes.results.length}, Reason: ${liveRes.reason || 'NONE'}, Error: ${liveRes.error || 'NONE'}`);
 
           if (liveRes.success && liveRes.results.length > 0) {
-            for (const item of liveRes.results.slice(0, 4)) {
-              const dedup = checkOpportunityDeduplication(item, formattedOpportunities);
-              console.log(`[Chat API Dedup] Item: "${item.title}" (${item.url}) -> ${dedup.classification}`);
-              if (dedup.classification === 'DISTINCT_LIVE_OPPORTUNITY') {
-                try {
-                  const dossier = await verifyOpportunityUrl(item.url, 'LIVE_WEB');
-                  const gateOpp = validateLiveDiscoveryThroughGate(item, dossier);
-                  console.log(`[Chat API Verifier Gate] "${item.title}" -> Verified: ${gateOpp.isOfficiallyVerified}, Provenance: ${gateOpp.provenance}, Lifecycle: ${gateOpp.lifecycleStatus}`);
-                  if (gateOpp.isOfficiallyVerified && gateOpp.provenance === 'LIVE_VERIFIED') {
-                    liveOpportunities.push(gateOpp);
+            const candidateSlice = liveRes.results.slice(0, 4);
+            const verifiedCandidates = await Promise.all(
+              candidateSlice.map(async (item) => {
+                const dedup = checkOpportunityDeduplication(item, formattedOpportunities);
+                console.log(`[Chat API Dedup] Item: "${item.title}" (${item.url}) -> ${dedup.classification}`);
+                if (dedup.classification === 'DISTINCT_LIVE_OPPORTUNITY') {
+                  try {
+                    const dossier = await verifyOpportunityUrl(item.url, 'LIVE_WEB');
+                    const gateOpp = validateLiveDiscoveryThroughGate(item, dossier);
+                    console.log(`[Chat API Verifier Gate] "${item.title}" -> Verified: ${gateOpp.isOfficiallyVerified}, Provenance: ${gateOpp.provenance}, Lifecycle: ${gateOpp.lifecycleStatus}`);
+                    return gateOpp;
+                  } catch (verifyErr) {
+                    console.warn('[Chat API Live Verifier Error]', verifyErr);
+                    return null;
                   }
-                } catch (verifyErr) {
-                  console.warn('[Chat API Live Verifier Error]', verifyErr);
                 }
+                return null;
+              })
+            );
+
+            for (const gateOpp of verifiedCandidates) {
+              if (gateOpp) {
+                liveOpportunities.push(gateOpp);
               }
             }
           }
@@ -315,10 +324,39 @@ export async function POST(req: Request) {
       liveSearchStatus,
     });
 
+    const compactOpportunities = allVerifiedOpportunities.map(opp => ({
+      id: opp.id,
+      title: opp.title,
+      sponsor: opp.sponsor,
+      type: opp.type,
+      provenance: opp.provenance,
+      isOfficiallyVerified: opp.isOfficiallyVerified,
+      lifecycleStatus: opp.lifecycleStatus,
+      displayStatus: opp.displayStatus,
+      deadline: opp.deadline,
+      deadlineConfidence: opp.deadlineConfidence,
+      programmeStartDate: opp.programmeStartDate || 'Unconfirmed',
+      applyUrl: opp.applyUrl,
+      sourceTier: opp.sourceAuthenticityTier,
+      isNigerianUndergradEligible: opp.isNigerianUndergradEligible,
+      evidenceSnippet: opp.evidenceSnippet ? opp.evidenceSnippet.slice(0, 300) : undefined,
+      deadlineSnippet: opp.deadlineEvidenceSnippet ? opp.deadlineEvidenceSnippet.slice(0, 200) : undefined,
+      eligibilityEvidence: {
+        status: opp.eligibilityEvidence?.status || 'GENERAL_GUIDANCE_UNVERIFIED',
+        degree: opp.eligibilityEvidence?.degreeEvidenceSnippet,
+        nationality: opp.eligibilityEvidence?.nationalityEvidenceSnippet,
+        remote: opp.eligibilityEvidence?.remoteArrangementSnippet,
+        workAuth: opp.eligibilityEvidence?.workAuthSnippet,
+        startDate: opp.eligibilityEvidence?.startDateSnippet,
+        guidance: opp.eligibilityEvidence?.guidanceNotice,
+      },
+      archivalNotice: opp.archivalNotice,
+    }));
+
     const researchGuidelines = isResearchIntent
       ? `
 # Grounded Opportunity Records
-${allVerifiedOpportunities.length > 0 ? `OPPORTUNITY CONTEXT (${allVerifiedOpportunities.length} opportunities: Live Verified: ${liveOpportunities.length}, Historical Database Archival: ${formattedOpportunities.length}):\n${JSON.stringify(allVerifiedOpportunities, null, 2)}` : 'No active opportunities matched in local database.'}
+${compactOpportunities.length > 0 ? `OPPORTUNITY CONTEXT (${compactOpportunities.length} opportunities: Live Verified: ${liveOpportunities.length}, Historical Database Archival: ${formattedOpportunities.length}):\n${JSON.stringify(compactOpportunities, null, 2)}` : 'No active opportunities matched in local database.'}
 
 # Strict Provenance & Backend Verification Rules
 - **Backend-Decided Verification**: You MUST strictly adhere to the backend verification status of each opportunity:
@@ -413,7 +451,30 @@ ${researchGuidelines}
     let firstChunk: string | null = null;
     let activeModelUsed = 'primary';
 
-    // 1. Attempt Primary Model (gemini-3.8-flash) with bounded retries
+    // Helper to race time-to-first-token without killing the underlying generation stream mid-flight
+    async function waitForFirstChunk(
+      iterator: AsyncIterator<string>,
+      timeoutMs: number
+    ): Promise<string | null> {
+      let timer: NodeJS.Timeout | null = null;
+      const timeoutPromise = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      });
+      try {
+        const nextPromise = iterator.next().then((res) => {
+          if (!res.done && res.value && typeof res.value === 'string' && res.value.length > 0) {
+            return res.value;
+          }
+          return null;
+        }).catch(() => null);
+
+        return await Promise.race([nextPromise, timeoutPromise]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    // 1. Attempt Primary Model (gemini-3.8-flash)
     try {
       const primaryResult = streamText({
         model: getAIModel('primary'),
@@ -422,16 +483,16 @@ ${researchGuidelines}
         temperature: AI_CONFIG.temperature.balanced,
         maxOutputTokens: AI_CONFIG.maxTokens.chat,
         maxRetries: AI_CONFIG.maxRetries,
-        abortSignal: AbortSignal.timeout(6000),
+        abortSignal: AbortSignal.timeout(55000),
         onFinish: async ({ text }) => {
           await saveConversationLog(text);
         },
       });
 
       const iterator = primaryResult.textStream[Symbol.asyncIterator]();
-      const first = await iterator.next();
-      if (!first.done && first.value && typeof first.value === 'string' && first.value.length > 0) {
-        firstChunk = first.value;
+      const first = await waitForFirstChunk(iterator, 5000);
+      if (first) {
+        firstChunk = first;
         activeStream = primaryResult;
         activeIterator = iterator;
         activeModelUsed = 'primary';
@@ -440,7 +501,7 @@ ${researchGuidelines}
       console.warn(`[Chat API] Primary model (${AI_CONFIG.primaryModelId}) failed before streaming started:`, primaryErr?.message || primaryErr);
     }
 
-    // 2. If Primary failed before streaming started, attempt Fallback Model (gemini-3.7-flash)
+    // 2. If Primary failed before streaming started, attempt Fallback Model (gemini-3.6-flash)
     if (!activeStream) {
       try {
         console.info(`[Chat API] Falling back to alternative model (${AI_CONFIG.fallbackModelId})...`);
@@ -451,16 +512,16 @@ ${researchGuidelines}
           temperature: AI_CONFIG.temperature.balanced,
           maxOutputTokens: AI_CONFIG.maxTokens.chat,
           maxRetries: AI_CONFIG.maxRetries,
-          abortSignal: AbortSignal.timeout(6000),
+          abortSignal: AbortSignal.timeout(55000),
           onFinish: async ({ text }) => {
             await saveConversationLog(text);
           },
         });
 
         const fallbackIterator = fallbackResult.textStream[Symbol.asyncIterator]();
-        const fallbackFirst = await fallbackIterator.next();
-        if (!fallbackFirst.done && fallbackFirst.value && typeof fallbackFirst.value === 'string' && fallbackFirst.value.length > 0) {
-          firstChunk = fallbackFirst.value;
+        const fallbackFirst = await waitForFirstChunk(fallbackIterator, 4000);
+        if (fallbackFirst) {
+          firstChunk = fallbackFirst;
           activeStream = fallbackResult;
           activeIterator = fallbackIterator;
           activeModelUsed = 'fallback';
@@ -470,7 +531,7 @@ ${researchGuidelines}
       }
     }
 
-    // 3. If Fallback also failed before streaming started, attempt Resilience Model (gemini-3.5-flash)
+    // 3. If Fallback also failed before streaming started, attempt Resilience Model (gemini-3.5-flash-lite)
     if (!activeStream) {
       try {
         console.info(`[Chat API] Falling back to resilience model (${AI_CONFIG.resilienceModelId})...`);
@@ -481,16 +542,16 @@ ${researchGuidelines}
           temperature: AI_CONFIG.temperature.balanced,
           maxOutputTokens: AI_CONFIG.maxTokens.chat,
           maxRetries: AI_CONFIG.maxRetries,
-          abortSignal: AbortSignal.timeout(25000),
+          abortSignal: AbortSignal.timeout(55000),
           onFinish: async ({ text }) => {
             await saveConversationLog(text);
           },
         });
 
         const resilienceIterator = resilienceResult.textStream[Symbol.asyncIterator]();
-        const resilienceFirst = await resilienceIterator.next();
-        if (!resilienceFirst.done && resilienceFirst.value && typeof resilienceFirst.value === 'string' && resilienceFirst.value.length > 0) {
-          firstChunk = resilienceFirst.value;
+        const resilienceFirst = await waitForFirstChunk(resilienceIterator, 12000);
+        if (resilienceFirst) {
+          firstChunk = resilienceFirst;
           activeStream = resilienceResult;
           activeIterator = resilienceIterator;
           activeModelUsed = 'resilience';
@@ -500,7 +561,7 @@ ${researchGuidelines}
       }
     }
 
-    // 4. If Resilience also failed before streaming started, attempt Ultra-Fast Speed Model (gemini-3.5-flash-lite)
+    // 4. If Resilience also failed before streaming started, attempt Ultra-Fast Speed Model (gemini-3.1-flash-lite)
     if (!activeStream) {
       try {
         console.info(`[Chat API] Falling back to speed model (${AI_CONFIG.speedModelId})...`);
@@ -511,16 +572,16 @@ ${researchGuidelines}
           temperature: AI_CONFIG.temperature.balanced,
           maxOutputTokens: AI_CONFIG.maxTokens.chat,
           maxRetries: AI_CONFIG.maxRetries,
-          abortSignal: AbortSignal.timeout(15000),
+          abortSignal: AbortSignal.timeout(55000),
           onFinish: async ({ text }) => {
             await saveConversationLog(text);
           },
         });
 
         const speedIterator = speedResult.textStream[Symbol.asyncIterator]();
-        const speedFirst = await speedIterator.next();
-        if (!speedFirst.done && speedFirst.value && typeof speedFirst.value === 'string' && speedFirst.value.length > 0) {
-          firstChunk = speedFirst.value;
+        const speedFirst = await waitForFirstChunk(speedIterator, 10000);
+        if (speedFirst) {
+          firstChunk = speedFirst;
           activeStream = speedResult;
           activeIterator = speedIterator;
           activeModelUsed = 'speed';

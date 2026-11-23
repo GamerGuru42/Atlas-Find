@@ -5,7 +5,7 @@
  * (active -> closing soon -> expired / closed), link integrity, and updates.
  */
 
-import { evaluateOpportunityLifecycle, normalizeDeadlineDate, LifecycleStatus } from '../opportunity/lifecycle.ts';
+import { evaluateOpportunityLifecycle, normalizeDeadlineDate, type LifecycleStatus } from '../opportunity/lifecycle.ts';
 
 export interface OpportunityStatusHealth {
   opportunityId: string;
