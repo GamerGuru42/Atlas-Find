@@ -473,9 +473,14 @@ export async function POST(req: Request) {
 - **MANDATORY INSTRUCTION**: You MUST state clearly and prominently in your very first paragraph that NO verified opportunities currently meet all of the user's specific constraints (e.g. fully remote software engineering internships starting in January 2027 that a Nigerian undergraduate studying in Nigeria can apply for).
 - **DO NOT PRESENT NON-MATCHING OPPORTUNITIES AS QUALIFYING**: You must NEVER present any of the vacancies in the Broader Catalogue as qualifying matches.
 - **Broader Catalogue Transparency**: You may discuss the vacancies in the Broader Catalogue strictly as supplementary market context, explaining explicitly why each one DOES NOT qualify:
+  * SpaceX: On-site in the US, requiring US Person status (citizen/permanent resident/asylee) under ITAR; strictly ineligible for remote Nigerian students.
   * Notion / Rivian: Hybrid or on-site in California/New York requiring US work authorization without visa sponsorship (e.g. F-1 CPT/OPT); not fully remote from Nigeria.
   * Amazon ADCI: On-site in Karnataka, India requiring Indian work authorization.
-  * NVIDIA: Summer 2027 on-site in Santa Clara, CA, not January 2027.
+  * NVIDIA: Workday listings run in Summer 2027 on-site in Santa Clara, CA, not January 2027.
+- **Secondary-Source & General Portal Guidelines**:
+  * For employers like Autodesk or NVIDIA where findings derive from general company career portals or unconfirmed cohort descriptions, do NOT present them as verified individual vacancies.
+  * Explicitly identify them as general unconfirmed background information from careers portals.
+  * Do NOT invent start dates, application forms, or deadlines for unconfirmed roles.
 `
       : '';
 

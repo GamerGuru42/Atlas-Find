@@ -75,6 +75,26 @@ test('Agent A (Discovery): Extracts structured queries and January 2027 start da
   const employerSpec = targetedSpecs.find(s => s.strategy === 'EMPLOYER_CAREERS');
   assert.ok(employerSpec, 'Must include EMPLOYER_CAREERS strategy');
   assert.ok(employerSpec.includeDomains?.includes('careers.microsoft.com'), 'Must target verified employer domains');
+
+  // Test Query C targeted search intent translation (Quantum computing in Antarctica starting Feb 2027 with Esperanto)
+  const queryCPrompt = "Find verified remote quantum computing PhD research fellowships in Antarctica starting in February 2027 that require fluency in Esperanto.";
+  const queryCStruct = parseNaturalLanguageSearch(queryCPrompt);
+  assert.strictEqual(queryCStruct.primarySubject, 'Quantum Computing');
+  assert.ok(queryCStruct.types?.includes('FELLOWSHIP'), 'Must detect FELLOWSHIP type');
+  assert.ok(queryCStruct.hostCountries?.includes('Antarctica'), 'Must detect Antarctica location');
+  assert.strictEqual(queryCStruct.timingLabel, 'February 2027');
+  assert.ok(queryCStruct.degreeLevels?.includes('phd'), 'Must detect PhD degree level');
+  assert.ok(queryCStruct.languages?.includes('Esperanto'), 'Must detect Esperanto language requirement');
+  assert.strictEqual(queryCStruct.isRemote, true, 'Must detect remote requirement');
+
+  const queryCSpecs = buildTargetedLiveSearchQueries(queryCPrompt, queryCStruct);
+  assert.ok(queryCSpecs.length >= 3, 'Must produce 3 targeted specs');
+  for (const spec of queryCSpecs) {
+    const qLower = spec.query.toLowerCase();
+    assert.ok(qLower.includes('quantum computing'), `Query must include quantum computing: "${spec.query}"`);
+    assert.ok(qLower.includes('fellowship') || qLower.includes('research'), `Query must include fellowship: "${spec.query}"`);
+    assert.ok(!qLower.includes('software engineering'), `Query must NOT include default software engineering: "${spec.query}"`);
+  }
 });
 
 // 3. Agent B: Eligibility Assistant
