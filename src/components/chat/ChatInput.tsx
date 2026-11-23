@@ -81,8 +81,8 @@ export function ChatInput({ input, setInput, onSubmit, isLoading, onStop }: Chat
   };
 
   return (
-    <div className={styles.inputArea}>
-      <form className={styles.inputWrapper} onSubmit={handleSubmitForm}>
+    <div className={styles.inputArea} role="region" aria-label="Message composition">
+      <form className={styles.inputWrapper} onSubmit={handleSubmitForm} aria-label="Send message to Atlas AI">
         <textarea
           ref={textareaRef}
           className={styles.input}
@@ -91,6 +91,7 @@ export function ChatInput({ input, setInput, onSubmit, isLoading, onStop }: Chat
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
           rows={1}
+          aria-label="Ask Atlas about scholarships, internships, eligibility, or strategy"
         />
         <div className={styles.inputControls}>
           {recognitionRef.current && (
@@ -99,8 +100,9 @@ export function ChatInput({ input, setInput, onSubmit, isLoading, onStop }: Chat
               className={`${styles.voiceButton} ${isListening ? styles.voiceListening : ''}`}
               onClick={toggleListening}
               title={isListening ? "Stop listening" : "Voice input"}
+              aria-label={isListening ? "Stop speech dictation" : "Start speech dictation"}
             >
-              {isListening ? <MicOff size={18} /> : <Mic size={18} />}
+              {isListening ? <MicOff size={18} aria-hidden="true" /> : <Mic size={18} aria-hidden="true" />}
             </button>
           )}
 
@@ -110,8 +112,9 @@ export function ChatInput({ input, setInput, onSubmit, isLoading, onStop }: Chat
               className={styles.stopButton}
               onClick={onStop}
               title="Stop generating"
+              aria-label="Stop AI message generation"
             >
-              <Square size={16} fill="currentColor" />
+              <Square size={16} fill="currentColor" aria-hidden="true" />
             </button>
           ) : (
             <button
@@ -119,8 +122,9 @@ export function ChatInput({ input, setInput, onSubmit, isLoading, onStop }: Chat
               className={styles.sendButton}
               disabled={!input.trim()}
               title="Send message"
+              aria-label="Send message to Atlas"
             >
-              <Send size={16} />
+              <Send size={16} aria-hidden="true" />
             </button>
           )}
         </div>

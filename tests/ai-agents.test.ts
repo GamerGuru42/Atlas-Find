@@ -8,7 +8,11 @@ import {
   isAIConfigured,
   AI_CONFIG,
 } from '../src/lib/ai/config.ts';
-import { parseNaturalLanguageSearch, buildLiveOpportunitySearchQuery } from '../src/lib/agents/discoveryAgent.ts';
+import {
+  parseNaturalLanguageSearch,
+  buildLiveOpportunitySearchQuery,
+  buildTargetedLiveSearchQueries,
+} from '../src/lib/agents/discoveryAgent.ts';
 import { explainOpportunityEligibility } from '../src/lib/agents/eligibilityAgent.ts';
 import { researchOpportunityBackground } from '../src/lib/agents/researchAgent.ts';
 import { generateApplicationStrategy } from '../src/lib/agents/applicationStrategistAgent.ts';
@@ -59,6 +63,18 @@ test('Agent A (Discovery): Extracts structured queries and January 2027 start da
   assert.ok(liveQuery.toLowerCase().includes('"software engineering"'), 'Must extract software engineering role');
   assert.ok(liveQuery.toLowerCase().includes('internship'), 'Must extract internship type');
   assert.ok(liveQuery.toLowerCase().includes('"january 2027"'), 'Must extract January 2027 intake constraint');
+
+  // Test targeted multi-query search builder (Phase 3)
+  const targetedSpecs = buildTargetedLiveSearchQueries("Find international or remote software engineering internships starting in January 2027 that Nigerian undergraduate students can apply for.");
+  assert.ok(targetedSpecs.length >= 3, 'Must produce at least 3 targeted search queries');
+  const atsSpec = targetedSpecs.find(s => s.strategy === 'ATS_PRIMARY');
+  assert.ok(atsSpec, 'Must include ATS_PRIMARY strategy');
+  assert.ok(atsSpec.includeDomains?.includes('boards.greenhouse.io'), 'Must target authoritative ATS domains');
+  assert.ok(atsSpec.query.includes('January 2027'), 'Must include January 2027 timing terms');
+
+  const employerSpec = targetedSpecs.find(s => s.strategy === 'EMPLOYER_CAREERS');
+  assert.ok(employerSpec, 'Must include EMPLOYER_CAREERS strategy');
+  assert.ok(employerSpec.includeDomains?.includes('careers.microsoft.com'), 'Must target verified employer domains');
 });
 
 // 3. Agent B: Eligibility Assistant

@@ -9,7 +9,10 @@ import { evaluateOpportunityLifecycle } from '@/lib/opportunity/lifecycle';
 import { isTavilyConfigured, executeLiveOpportunitySearch } from '@/lib/search/liveSearchProvider';
 import { verifyOpportunityUrl } from '@/lib/search/liveVerifier';
 import { checkOpportunityDeduplication } from '@/lib/search/deduplication';
-import { buildLiveOpportunitySearchQuery } from '@/lib/agents/discoveryAgent';
+import {
+  buildLiveOpportunitySearchQuery,
+  buildTargetedLiveSearchQueries,
+} from '@/lib/agents/discoveryAgent';
 import {
   validateDatabaseRecordThroughGate,
   validateLiveDiscoveryThroughGate,
@@ -271,41 +274,85 @@ export async function POST(req: Request) {
 
       if (shouldAttemptLiveSearch && isTavilyReady) {
         try {
-          const liveQuery = buildLiveOpportunitySearchQuery(userPrompt);
-          console.log(`[Chat API Live Search] Executing live search for query: "${liveQuery}" (isTavilyReady: ${isTavilyReady})`);
-          const liveRes = await executeLiveOpportunitySearch(liveQuery, {
-            searchDepth: 'advanced',
-            maxResults: 5,
-            timeoutMs: 8000,
-          });
+          const targetedSpecs = buildTargetedLiveSearchQueries(userPrompt);
+          console.log(`[Chat API Live Search] Executing ${targetedSpecs.length} targeted search queries (isTavilyReady: ${isTavilyReady})`);
 
-          console.log(`[Chat API Live Search Result] Success: ${liveRes.success}, Provider: ${liveRes.provider}, Count: ${liveRes.results.length}, Reason: ${liveRes.reason || 'NONE'}, Error: ${liveRes.error || 'NONE'}`);
-
-          if (liveRes.success && liveRes.results.length > 0) {
-            const candidateSlice = liveRes.results.slice(0, 4);
-            const verifiedCandidates = await Promise.all(
-              candidateSlice.map(async (item) => {
-                const dedup = checkOpportunityDeduplication(item, formattedOpportunities);
-                console.log(`[Chat API Dedup] Item: "${item.title}" (${item.url}) -> ${dedup.classification}`);
-                if (dedup.classification === 'DISTINCT_LIVE_OPPORTUNITY') {
-                  try {
-                    const dossier = await verifyOpportunityUrl(item.url, 'LIVE_WEB');
-                    const gateOpp = validateLiveDiscoveryThroughGate(item, dossier);
-                    console.log(`[Chat API Verifier Gate] "${item.title}" -> Verified: ${gateOpp.isOfficiallyVerified}, Provenance: ${gateOpp.provenance}, Lifecycle: ${gateOpp.lifecycleStatus}`);
-                    return gateOpp;
-                  } catch (verifyErr) {
-                    console.warn('[Chat API Live Verifier Error]', verifyErr);
-                    return null;
-                  }
-                }
-                return null;
+          // Execute targeted search queries in parallel with bounded timeout
+          const searchResponses = await Promise.all(
+            targetedSpecs.map(spec =>
+              executeLiveOpportunitySearch(spec.query, {
+                searchDepth: 'advanced',
+                maxResults: spec.maxResults || 5,
+                includeDomains: spec.includeDomains,
+                timeoutMs: 8000,
               })
-            );
+            )
+          );
 
-            for (const gateOpp of verifiedCandidates) {
-              if (gateOpp) {
-                liveOpportunities.push(gateOpp);
+          // Aggregate all unique candidates across queries
+          const rawCandidates: any[] = [];
+          const seenUrls = new Set<string>();
+
+          for (const sRes of searchResponses) {
+            console.log(`[Chat API Live Search Result] Success: ${sRes.success}, Provider: ${sRes.provider}, Count: ${sRes.results.length}, Query: "${sRes.query}"`);
+            if (sRes.success && sRes.results.length > 0) {
+              for (const item of sRes.results) {
+                const normUrl = item.url.toLowerCase();
+                if (!seenUrls.has(normUrl)) {
+                  seenUrls.add(normUrl);
+                  rawCandidates.push(item);
+                }
               }
+            }
+          }
+
+          // Inspect unique candidates in parallel (inspecting up to 8 distinct URLs)
+          const candidateSlice = rawCandidates.slice(0, 8);
+          const verifiedCandidates = await Promise.all(
+            candidateSlice.map(async (item) => {
+              const dedup = checkOpportunityDeduplication(item, formattedOpportunities);
+              console.log(`[Chat API Dedup] Item: "${item.title}" (${item.url}) -> ${dedup.classification}`);
+              if (dedup.classification === 'DISTINCT_LIVE_OPPORTUNITY') {
+                try {
+                  const dossier = await verifyOpportunityUrl(item.url, 'LIVE_WEB');
+                  const gateOpp = validateLiveDiscoveryThroughGate(item, dossier);
+                  console.log(`[Chat API Verifier Gate] "${item.title}" -> Verified: ${gateOpp.isOfficiallyVerified}, Provenance: ${gateOpp.provenance}, Lifecycle: ${gateOpp.lifecycleStatus}`);
+
+                  // If this candidate was a directory or aggregator lead that yielded primary employer ATS leads, follow them!
+                  if (dossier.extractedLeadUrls && dossier.extractedLeadUrls.length > 0) {
+                    console.log(`[Chat API Lead Resolution] Following ${dossier.extractedLeadUrls.length} extracted primary leads from "${item.title}"`);
+                    for (const leadUrl of dossier.extractedLeadUrls.slice(0, 2)) {
+                      try {
+                        const leadDossier = await verifyOpportunityUrl(leadUrl, 'LIVE_WEB');
+                        const leadGateOpp = validateLiveDiscoveryThroughGate({
+                          title: leadDossier.opportunityTitle || 'Employer Opportunity',
+                          url: leadUrl,
+                          rawUrl: leadUrl,
+                          sponsor: leadDossier.sponsoringOrganization,
+                        }, leadDossier);
+                        console.log(`[Chat API Resolved Lead Gate] "${leadGateOpp.title}" (${leadUrl}) -> Verified: ${leadGateOpp.isOfficiallyVerified}, Provenance: ${leadGateOpp.provenance}`);
+                        if (leadGateOpp.isOfficiallyVerified && leadGateOpp.provenance === 'LIVE_VERIFIED') {
+                          liveOpportunities.push(leadGateOpp);
+                        }
+                      } catch (leadErr) {
+                        console.warn('[Chat API Lead Resolution Error]', leadErr);
+                      }
+                    }
+                  }
+
+                  return gateOpp;
+                } catch (verifyErr) {
+                  console.warn('[Chat API Live Verifier Error]', verifyErr);
+                  return null;
+                }
+              }
+              return null;
+            })
+          );
+
+          for (const gateOpp of verifiedCandidates) {
+            if (gateOpp) {
+              liveOpportunities.push(gateOpp);
             }
           }
         } catch (searchErr) {
@@ -371,6 +418,14 @@ ${compactOpportunities.length > 0 ? `OPPORTUNITY CONTEXT (${compactOpportunities
   * For opportunities with \`"eligibilityEvidence": { "status": "EVIDENCE_BACKED" }\`, cite the verified criteria alongside the supporting evidence snippet.
   * For opportunities with \`"eligibilityEvidence": { "status": "GENERAL_GUIDANCE_UNVERIFIED" }\` (including all \`DATABASE_ARCHIVAL\` records), you MUST explicitly identify all eligibility, remote work, visa, and degree criteria as general guidance from past catalog records that has NOT been verified against the current cycle, and urge the user to confirm directly on the official portal.
 - **Search Status Transparency**: If live web search is unavailable, inform the user honestly right at the start of your response.
+- **Phase 3 Primary-Source Categorization Directives**:
+  * When presenting findings to the user, strictly separate:
+    1. **Individual opportunities verified through official sources**: Primary employer or official programme application pages where status and vacancy are confirmed.
+    2. **Individual opportunities found but not verified**: Specific roles or programmes whose current cycle status remains unconfirmed.
+    3. **Aggregator and directory leads**: Secondary aggregators, job boards, or community repositories (e.g. UTern, GitHub); present them strictly as directory leads, not verified vacancies.
+    4. **Historical database records**: AtlasFind archival catalog records; explain their historical nature clearly.
+    5. **Irrelevant or rejected results**: Proactively explain if search results mention 2027 only as a student graduation cohort (e.g. "Class of 2027") or for Summer 2027, noting that these do not represent January 2027 start dates.
+  * If no individual opportunity currently meets the full verification requirements for January 2027, state this plainly and honestly without manufacturing results.
 - **January 2027 Search Readiness**: If the user is inquiring about January 2027 internships or intakes, clearly distinguish the programme start date (January 2027) from application deadlines (which often fall in Autumn 2026).
 - **Match Explanations**: Clearly explain why the opportunity matches their nationality, degree level, and discipline based on verified data or clearly labeled general guidance.
 - **Structured Recommendations**: Whenever you recommend an active opportunity from the context, append a structured JSON block at the very end of your response for each opportunity:

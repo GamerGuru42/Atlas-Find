@@ -199,4 +199,69 @@ export function buildLiveOpportunitySearchQuery(
   return terms.join(' ');
 }
 
+export interface TargetedSearchSpec {
+  strategy: 'ATS_PRIMARY' | 'EMPLOYER_CAREERS' | 'RESEARCH_PROGRAMME' | 'DIRECT_DISCOVERY';
+  query: string;
+  includeDomains?: string[];
+  maxResults?: number;
+}
+
+/**
+ * Builds multiple targeted search specifications to discover individual employer vacancies,
+ * ATS listings, and primary research/university programmes rather than relying solely on a single broad query.
+ */
+export function buildTargetedLiveSearchQueries(
+  prompt: string,
+  structuredQuery?: StructuredDiscoveryQuery
+): TargetedSearchSpec[] {
+  const query = structuredQuery || parseNaturalLanguageSearch(prompt);
+  const text = prompt.toLowerCase();
+  const specs: TargetedSearchSpec[] = [];
+
+  const role = (query.disciplines && query.disciplines.length > 0)
+    ? query.disciplines[0]
+    : 'Software Engineering';
+
+  const isJan2027 = text.includes('january 2027') || text.includes('jan 2027') || text.includes('winter 2027') || text.includes('start in january 2027') || text.includes('starting in january 2027');
+  const timingTerms = isJan2027 ? '"January 2027" OR "Winter 2027" OR "Jan 2027"' : '2027';
+
+  // 1. Primary Enterprise ATS Search (Greenhouse, Lever, Workday, Ashby, SmartRecruiters)
+  specs.push({
+    strategy: 'ATS_PRIMARY',
+    query: `"${role}" internship (${timingTerms}) (apply OR student OR undergraduate)`,
+    includeDomains: [
+      'boards.greenhouse.io',
+      'jobs.lever.co',
+      'myworkdayjobs.com',
+      'jobs.ashbyhq.com',
+      'careers.smartrecruiters.com',
+    ],
+    maxResults: 4,
+  });
+
+  // 2. Official Technology Employer Portals (Tier 1 Verified Careers)
+  specs.push({
+    strategy: 'EMPLOYER_CAREERS',
+    query: `"${role}" ("internship" OR "intern") (${timingTerms}) careers (apply OR undergraduate)`,
+    includeDomains: [
+      'careers.microsoft.com',
+      'careers.google.com',
+      'metacareers.com',
+      'amazon.jobs',
+      'apple.com',
+      'bloomberg.com',
+    ],
+    maxResults: 4,
+  });
+
+  // 3. Direct Live Web Discovery (broader candidate discovery)
+  specs.push({
+    strategy: 'DIRECT_DISCOVERY',
+    query: buildLiveOpportunitySearchQuery(prompt, query),
+    maxResults: 5,
+  });
+
+  return specs;
+}
+
 

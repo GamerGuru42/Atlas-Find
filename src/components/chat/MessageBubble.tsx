@@ -104,8 +104,8 @@ export function MessageBubble({ message, onRetryLastMsg, onAskMore }: MessageBub
       const visibleOpps = hasMany && collapsed ? oppsToRender.slice(0, limit) : oppsToRender;
 
       elements.push(
-        <div key={`opp-group-${keyPrefix}`} className={styles.opportunityGroup}>
-          <div className={styles.opportunitiesGrid}>
+        <div key={`opp-group-${keyPrefix}`} className={styles.opportunityGroup} role="region" aria-label="Recommended Opportunities">
+          <div className={styles.opportunitiesGrid} role="list">
             {visibleOpps.map((opp, idx) => (
               <InlineOpportunityCard
                 key={opp.id || idx}
@@ -118,6 +118,8 @@ export function MessageBubble({ message, onRetryLastMsg, onAskMore }: MessageBub
             <button
               className={styles.collapseToggle}
               onClick={() => setCollapsed(!collapsed)}
+              aria-expanded={!collapsed}
+              aria-label={collapsed ? `Show ${oppsToRender.length - limit} more opportunities` : 'Show fewer opportunities'}
             >
               {collapsed
                 ? `Show ${oppsToRender.length - limit} more opportunities`
@@ -230,21 +232,21 @@ function InlineOpportunityCard({ opp, onAskMore }: { opp: OpportunityData; onAsk
   };
 
   return (
-    <div className={styles.oppCard}>
+    <article className={styles.oppCard} role="listitem" aria-labelledby={`opp-title-${opp.id}`}>
       <div className={styles.oppHeader}>
         <div>
-          <h4 className={styles.oppTitle}>{opp.title}</h4>
+          <h4 id={`opp-title-${opp.id}`} className={styles.oppTitle}>{opp.title}</h4>
           <span className={styles.oppSponsor}>{opp.sponsor}</span>
         </div>
-        <div className={styles.scoreBadge} title="Atlas Match Score">
-          <Sparkles size={12} className={styles.scoreIcon} />
+        <div className={styles.scoreBadge} title="Atlas Match Score" aria-label={`Match score: ${opp.score} percent`}>
+          <Sparkles size={12} className={styles.scoreIcon} aria-hidden="true" />
           <span>{opp.score}%</span>
         </div>
       </div>
 
       <div className={styles.oppMeta}>
         <div className={styles.metaItem}>
-          <Calendar size={13} />
+          <Calendar size={13} aria-hidden="true" />
           <span style={isClosed ? { color: '#ef4444', fontWeight: 600 } : {}}>
             {isClosed ? 'Closed · ' : ''}{opp.deadline}
           </span>
@@ -252,7 +254,7 @@ function InlineOpportunityCard({ opp, onAskMore }: { opp: OpportunityData; onAsk
       </div>
 
       {showUpsell && (
-        <div className={styles.inlineUpsell}>
+        <div className={styles.inlineUpsell} role="alert">
           <div className={styles.upsellBadge}>⭐ PRO UPGRADE REQUIRED</div>
           <p>You have reached the limit of 20 saved opportunities. Upgrade to save unlimited opportunities.</p>
           <Link href="/settings/subscription" className={styles.upsellBtn}>
@@ -266,8 +268,9 @@ function InlineOpportunityCard({ opp, onAskMore }: { opp: OpportunityData; onAsk
           className={`${styles.oppActionBtn} ${isSaved ? styles.oppActionBtnSaved : ''}`}
           onClick={handleSave}
           disabled={isSaving || isSaved}
+          aria-label={isSaved ? `${opp.title} is saved` : isSaving ? `Saving ${opp.title}` : `Save ${opp.title} to application tracker`}
         >
-          <Save size={12} />
+          <Save size={12} aria-hidden="true" />
           <span>{isSaved ? 'Saved' : isSaving ? 'Saving...' : 'Save'}</span>
         </button>
 
@@ -276,8 +279,9 @@ function InlineOpportunityCard({ opp, onAskMore }: { opp: OpportunityData; onAsk
             className={styles.oppActionBtn}
             style={{ opacity: 0.6, cursor: 'not-allowed', color: '#94a3b8' }}
             title="Applications for this cycle have closed"
+            aria-label={`Applications for ${opp.title} have closed`}
           >
-            <Compass size={12} />
+            <Compass size={12} aria-hidden="true" />
             <span>Closed</span>
           </span>
         ) : (
@@ -286,8 +290,9 @@ function InlineOpportunityCard({ opp, onAskMore }: { opp: OpportunityData; onAsk
             target="_blank"
             rel="noopener noreferrer"
             className={styles.oppActionBtn}
+            aria-label={`Open official portal for ${opp.title} (opens in new window)`}
           >
-            <Compass size={12} />
+            <Compass size={12} aria-hidden="true" />
             <span>View</span>
           </a>
         )}
@@ -295,11 +300,12 @@ function InlineOpportunityCard({ opp, onAskMore }: { opp: OpportunityData; onAsk
         <button
           className={styles.oppActionBtn}
           onClick={() => onAskMore?.(opp.title)}
+          aria-label={`Ask Atlas AI advisor more questions about ${opp.title}`}
         >
-          <HelpCircle size={12} />
+          <HelpCircle size={12} aria-hidden="true" />
           <span>Ask More</span>
         </button>
       </div>
-    </div>
+    </article>
   );
 }

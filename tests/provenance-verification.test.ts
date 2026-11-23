@@ -650,4 +650,68 @@ describe('AtlasFind Provenance & Backend Verification Enforcement', () => {
     assert.strictEqual(gateLive.eligibilityEvidence.durationSnippet, 'Duration: 12 weeks full-time');
     assert.strictEqual(gateLive.eligibilityEvidence.startDateSnippet, 'Starting date: January 2027');
   });
+
+  // Test 13: Extract primary employer ATS leads from directory page
+  it('Test 13: inspectPageContent extracts primary employer ATS links from directory/aggregator HTML', () => {
+    const mockDirectoryHtml = `
+      <!DOCTYPE html>
+      <html>
+        <head><title>2027 SWE College Jobs List</title></head>
+        <body>
+          <h1>2027 SWE Internship List</h1>
+          <p>Community tracked positions:</p>
+          <table>
+            <tr>
+              <td>Acme Corp</td>
+              <td><a href="https://boards.greenhouse.io/acme/jobs/987654">Apply on Greenhouse</a></td>
+            </tr>
+            <tr>
+              <td>Beta Tech</td>
+              <td><a href="https://jobs.lever.co/betatech/123456">Apply on Lever</a></td>
+            </tr>
+            <tr>
+              <td>Gamma AI</td>
+              <td><a href="https://gamma.myworkdayjobs.com/en-US/careers/job/SWE-Intern_R102">Apply on Workday</a></td>
+            </tr>
+          </table>
+        </body>
+      </html>
+    `;
+
+    const dossier = inspectPageContent(mockDirectoryHtml, 'https://github.com/speedyapply/2027-SWE-College-Jobs');
+    assert.ok(dossier.extractedLeadUrls && dossier.extractedLeadUrls.length >= 3, 'Must extract primary ATS links');
+    assert.ok(dossier.extractedLeadUrls.includes('https://boards.greenhouse.io/acme/jobs/987654'), 'Must extract Greenhouse link');
+    assert.ok(dossier.extractedLeadUrls.includes('https://jobs.lever.co/betatech/123456'), 'Must extract Lever link');
+    assert.ok(dossier.extractedLeadUrls.includes('https://gamma.myworkdayjobs.com/en-US/careers/job/SWE-Intern_R102'), 'Must extract Workday link');
+  });
+
+  // Test 14: Distinguish Summer 2027 and graduation cohort from January 2027 start date
+  it('Test 14: inspectPageContent distinguishes Summer 2027 and student graduation cohort from January 2027 start date', () => {
+    // Case A: Summer 2027
+    const summerHtml = `
+      <!DOCTYPE html>
+      <html>
+        <head><title>Software Engineering Intern - Summer 2027</title></head>
+        <body>
+          <p>This 12-week internship is for Summer 2027 running from June to August 2027.</p>
+        </body>
+      </html>
+    `;
+    const summerDossier = inspectPageContent(summerHtml, 'https://careers.google.com/jobs/results/111');
+    assert.strictEqual(summerDossier.programmeStartDate, 'Summer 2027', 'Must classify as Summer 2027, not January 2027');
+
+    // Case B: Class of 2027 (graduation year only)
+    const cohortHtml = `
+      <!DOCTYPE html>
+      <html>
+        <head><title>Software Engineer Intern</title></head>
+        <body>
+          <p>Must be a current undergraduate student with an anticipated graduation of Class of 2027.</p>
+        </body>
+      </html>
+    `;
+    const cohortDossier = inspectPageContent(cohortHtml, 'https://boards.greenhouse.io/acme/jobs/222');
+    assert.notStrictEqual(cohortDossier.programmeStartDate, 'January 2027', 'Graduation cohort Class of 2027 must NOT be classified as January 2027 start date');
+    assert.strictEqual(cohortDossier.startDateConfidence, 'UNCONFIRMED', 'Start date confidence must remain UNCONFIRMED');
+  });
 });

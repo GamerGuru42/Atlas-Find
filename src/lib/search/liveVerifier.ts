@@ -85,6 +85,9 @@ export interface VerifiedOpportunityDossier {
   fundingDetails?: string | null;
   fundingConfidence: VerificationConfidence;
 
+  // Primary leads extracted from directories or aggregators
+  extractedLeadUrls?: string[];
+
   // Audit metadata
   verifiedAt: string;
   verificationNotes: string[];
@@ -258,6 +261,39 @@ export function inspectPageContent(
 
   dossier.opportunityTitle = pageTitle;
 
+  // 1B. Extract primary job/application leads from aggregators or directories
+  const isAggregatorOrDirectory =
+    domainClassification.tier === 'TIER_3_AGGREGATOR' ||
+    normalized.hostname.includes('github.com') ||
+    normalized.hostname.includes('utern.ai') ||
+    normalized.hostname.includes('internshipdaily.com') ||
+    normalized.hostname.includes('indeed.com');
+
+  if (isAggregatorOrDirectory) {
+    const primaryLinks: string[] = [];
+    $('a[href]').each((_, el) => {
+      const href = $(el).attr('href');
+      if (!href) return;
+      try {
+        const resolved = new URL(href, targetUrl);
+        if (resolved.protocol === 'https:' || resolved.protocol === 'http:') {
+          const host = resolved.hostname.toLowerCase();
+          const isAtsOrEmployer =
+            AUTHORITATIVE_ATS_DOMAINS.some(ats => host === ats || host.endsWith('.' + ats)) ||
+            host.includes('careers.') ||
+            host.includes('jobs.');
+          if (isAtsOrEmployer && !primaryLinks.includes(resolved.href)) {
+            primaryLinks.push(resolved.href);
+          }
+        }
+      } catch {}
+    });
+    if (primaryLinks.length > 0) {
+      dossier.extractedLeadUrls = primaryLinks.slice(0, 5);
+      notes.push(`Extracted ${primaryLinks.length} primary employer ATS/career leads from directory page`);
+    }
+  }
+
   // 2. Structured Data Inspection (JSON-LD schema.org/JobPosting)
   $('script[type="application/ld+json"]').each((_, elem) => {
     try {
@@ -369,20 +405,37 @@ export function inspectPageContent(
     notes.push('Page explicitly states evaluation is on a rolling basis');
   }
 
-  // B. Programme Start Date (e.g. January 2027)
-  const startDateRegex = /(start(?:ing)? (?:date|in|period)?[:\s]+(january|february|march|april|may|june|july|august|september|october|november|december|spring|summer|fall|winter)\s+(\d{4}))/i;
-  const startMatch = startDateRegex.exec(cleanBodyText);
-  if (startMatch) {
-    dossier.programmeStartDate = `${startMatch[2]} ${startMatch[3]}`;
+  // B. Programme Start Date (e.g. January 2027 vs Summer 2027 vs graduation cohort)
+  const isSummer2027Only = /summer 2027/i.test(cleanBodyText) && !/january 2027|winter 2027/i.test(cleanBodyText);
+  const isGraduationClassOnly = /(class of 2027|graduating (?:in|by)? (?:december 2026|january 2027|may 2027|june 2027|2027)|anticipated graduation)/i.test(cleanBodyText);
+
+  if (isSummer2027Only) {
+    dossier.programmeStartDate = 'Summer 2027';
     dossier.startDateConfidence = 'CONFIRMED';
-    dossier.startDateEvidence = {
-      claim: `Programme start date: ${startMatch[0]}`,
-      evidenceSnippet: cleanBodyText.slice(Math.max(0, startMatch.index - 40), Math.min(cleanBodyText.length, startMatch.index + 80)),
-      sourceUrl: targetUrl,
-    };
-  } else if (/january 2027|winter 2027/i.test(cleanBodyText)) {
-    dossier.programmeStartDate = 'January 2027';
-    dossier.startDateConfidence = 'MODERATE';
+    notes.push('Vacancy start date is Summer 2027; does not match January 2027 window');
+  } else {
+    const startDateRegex = /(start(?:ing)? (?:date|in|period)?[:\s]+(january|february|march|april|may|june|july|august|september|october|november|december|spring|summer|fall|winter)\s+(\d{4}))/i;
+    const startMatch = startDateRegex.exec(cleanBodyText);
+    if (startMatch) {
+      dossier.programmeStartDate = `${startMatch[2]} ${startMatch[3]}`;
+      dossier.startDateConfidence = 'CONFIRMED';
+      dossier.startDateEvidence = {
+        claim: `Programme start date: ${startMatch[0]}`,
+        evidenceSnippet: cleanBodyText.slice(Math.max(0, startMatch.index - 40), Math.min(cleanBodyText.length, startMatch.index + 80)),
+        sourceUrl: targetUrl,
+      };
+    } else if (/(?:internship|intake|program(?:me)?|term|cohort) (?:starting|in|for)?\s*(?:january 2027|winter 2027)/i.test(cleanBodyText)) {
+      dossier.programmeStartDate = 'January 2027';
+      dossier.startDateConfidence = 'MODERATE';
+      dossier.startDateEvidence = {
+        claim: 'Programme start period: January 2027 / Winter 2027',
+        evidenceSnippet: 'Opportunity explicitly references January 2027 / Winter 2027 intake or cohort',
+        sourceUrl: targetUrl,
+      };
+    } else if (isGraduationClassOnly) {
+      notes.push('Mention of 2027 refers strictly to candidate graduation cohort, not internship start date');
+      dossier.startDateConfidence = 'UNCONFIRMED';
+    }
   }
 
   // C. Application Deadline (if not already found in JSON-LD)
