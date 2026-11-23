@@ -1,17 +1,19 @@
 /**
  * AtlasFind - Provenance & Backend Verification Gate Acceptance Test Suite
  *
- * Verifies the 10 mandatory provenance and backend-enforced verification rules:
+ * Verifies the mandatory provenance, backend-enforced verification, and evidence enforcement rules:
  * 1. Missing Tavily search credentials sets liveSearchStatus: 'LIVE_SEARCH_UNAVAILABLE' and yields 0 LIVE_VERIFIED opportunities.
  * 2. Database records passed through validateDatabaseRecordThroughGate always receive provenance: 'DATABASE_ARCHIVAL' and isOfficiallyVerified: false.
  * 3. Live discovery with extracted deadline evidence receives hasDeadlineEvidence: true and verified deadline.
  * 4. Live discovery without deadline evidence retains deadline: 'Unconfirmed' and deadlineConfidence: 'UNCONFIRMED'.
- * 5. Live page with explicit closed notice receives lifecycleStatus: 'CONFIRMED_CLOSED'.
+ * 5. Live page with explicit closed notice receives lifecycleStatus: 'CONFIRMED_CURRENTLY_CLOSED'.
  * 6. Root/general organization homepage (e.g. summerofcode.withgoogle.com/) receives isSpecificOpportunity: false and provenance: 'UNVERIFIED'.
  * 7. Specific ATS opportunity (e.g. Greenhouse/Lever job URL with application form) passes verification with isOfficiallyVerified: true.
  * 8. Authoritative ATS domains (Greenhouse, Workday, Lever) correctly classified as Tier 1.5.
  * 9. sanitizeOpportunityOutput overrides any LLM attempt to claim CONFIRMED_OPEN or invent dates on unverified/archival IDs.
  * 10. Every opportunity in validateDatabaseRecordThroughGate and validateLiveDiscoveryThroughGate preserves its explicit provenance classification.
+ * 11. Strict separation between HISTORICAL_CYCLE_CLOSED and CONFIRMED_CURRENTLY_CLOSED (a past DB deadline never implies current cycle is closed).
+ * 12. Strict evidence enforcement on eligibility, work authorization, remote arrangements, and duration claims (EVIDENCE_BACKED vs GENERAL_GUIDANCE_UNVERIFIED).
  */
 
 import { describe, it } from 'node:test';
@@ -23,6 +25,7 @@ import {
   sanitizeOpportunityOutput,
   type GateVerifiedOpportunity,
   type ProvenanceClassification,
+  type GateLifecycleStatus,
 } from '../src/lib/search/verificationGate.ts';
 
 import {
@@ -195,8 +198,8 @@ describe('AtlasFind Provenance & Backend Verification Enforcement', () => {
     assert.strictEqual(gateResult.deadlineConfidence, 'UNCONFIRMED');
   });
 
-  // Test 5: Live page with explicit closed notice receives CONFIRMED_CLOSED
-  it('Test 5: Live page with explicit closed notice receives lifecycleStatus: CONFIRMED_CLOSED', () => {
+  // Test 5: Live page with explicit closed notice receives CONFIRMED_CURRENTLY_CLOSED
+  it('Test 5: Live page with explicit closed notice receives lifecycleStatus: CONFIRMED_CURRENTLY_CLOSED', () => {
     const candidate = {
       id: 'live_test_3',
       title: 'ESA Student Internship Programme 2026',
@@ -243,8 +246,8 @@ describe('AtlasFind Provenance & Backend Verification Enforcement', () => {
 
     const gateResult = validateLiveDiscoveryThroughGate(candidate, mockDossier);
 
-    assert.strictEqual(gateResult.lifecycleStatus, 'CONFIRMED_CLOSED');
-    assert.strictEqual(gateResult.displayStatus, 'Confirmed Closed');
+    assert.strictEqual(gateResult.lifecycleStatus, 'CONFIRMED_CURRENTLY_CLOSED');
+    assert.strictEqual(gateResult.displayStatus, 'Confirmed Currently Closed (Verified on Live Page)');
     assert.strictEqual(gateResult.isNigerianUndergradEligible, false);
     assert.ok(gateResult.evidenceSnippet?.includes('closed'));
   });
@@ -419,6 +422,10 @@ describe('AtlasFind Provenance & Backend Verification Enforcement', () => {
         degreeLevel: [],
         isNigerianUndergradEligible: true,
         archivalNotice: 'Retrieved from AtlasFind historical catalog.',
+        eligibilityEvidence: {
+          status: 'GENERAL_GUIDANCE_UNVERIFIED',
+          guidanceNotice: 'General historical guidance.',
+        },
       },
     ];
 
@@ -501,5 +508,146 @@ describe('AtlasFind Provenance & Backend Verification Enforcement', () => {
     );
     assert.ok(validClassifications.includes(liveUnverified.provenance));
     assert.strictEqual(liveUnverified.provenance, 'UNVERIFIED');
+  });
+
+  // Test 11: Unambiguous distinction between HISTORICAL_CYCLE_CLOSED and CONFIRMED_CURRENTLY_CLOSED
+  it('Test 11: Past database deadline yields HISTORICAL_CYCLE_CLOSED (never CONFIRMED_CURRENTLY_CLOSED); live page notice yields CONFIRMED_CURRENTLY_CLOSED', () => {
+    // 1. Past database record
+    const pastDbOpp = {
+      id: 'past_db_1',
+      title: 'Microsoft Explore 2026',
+      deadline: '2026-10-15T23:59:59.000Z', // In the past
+      applyUrl: 'https://careers.microsoft.com/v2/global/en/exploremicrosoft',
+    };
+    const gatePastDb = validateDatabaseRecordThroughGate(pastDbOpp);
+    assert.strictEqual(gatePastDb.lifecycleStatus, 'HISTORICAL_CYCLE_CLOSED', 'Past DB record must be stamped HISTORICAL_CYCLE_CLOSED');
+    assert.notStrictEqual(gatePastDb.lifecycleStatus, 'CONFIRMED_CURRENTLY_CLOSED', 'Past DB record must NEVER be marked CONFIRMED_CURRENTLY_CLOSED');
+    assert.ok(gatePastDb.displayStatus.includes('Historical Cycle Closed'), 'Display status must clearly state historical cycle');
+    assert.ok(gatePastDb.archivalNotice?.includes('does NOT establish that a current or upcoming intake is closed'), 'Notice must clarify upcoming cycle is unverified');
+
+    // 2. Live opportunity with confirmed closed notice on page
+    const liveClosedCandidate = {
+      id: 'live_closed_1',
+      title: 'ESA Internships 2026',
+      url: 'https://jobs.esa.int/job/12345',
+    };
+    const liveClosedDossier: VerifiedOpportunityDossier = {
+      rawUrl: liveClosedCandidate.url,
+      canonicalUrl: liveClosedCandidate.url,
+      provenance: 'LIVE_WEB',
+      sourceDomain: 'jobs.esa.int',
+      sourceAuthenticityTier: 'TIER_1_OFFICIAL_INSTITUTION',
+      isAuthenticSource: true,
+      opportunityTitle: 'ESA Internships 2026',
+      isSpecificOpportunity: true,
+      lifecycleStatus: 'CONFIRMED_CLOSED',
+      statusConfidence: 'CONFIRMED',
+      statusEvidence: {
+        claim: 'Applications closed notice on page',
+        evidenceSnippet: 'The application period for this position has closed.',
+        sourceUrl: liveClosedCandidate.url,
+      },
+      deadlineConfidence: 'CONFIRMED',
+      isExplicitlyRolling: false,
+      startDateConfidence: 'UNCONFIRMED',
+      degreeLevels: [],
+      eligibleNationalities: [],
+      isNigerianUndergradEligible: 'UNCONFIRMED',
+      eligibilityConfidence: 'UNCONFIRMED',
+      fundingConfidence: 'UNCONFIRMED',
+      verifiedAt: new Date().toISOString(),
+      verificationNotes: ['Live closed notice verified'],
+    };
+    const gateLiveClosed = validateLiveDiscoveryThroughGate(liveClosedCandidate, liveClosedDossier);
+    assert.strictEqual(gateLiveClosed.lifecycleStatus, 'CONFIRMED_CURRENTLY_CLOSED', 'Live verified closed page must be CONFIRMED_CURRENTLY_CLOSED');
+    assert.strictEqual(gateLiveClosed.displayStatus, 'Confirmed Currently Closed (Verified on Live Page)');
+  });
+
+  // Test 12: Strict evidence enforcement on eligibility claims across all dimensions
+  it('Test 12: Database records are stamped GENERAL_GUIDANCE_UNVERIFIED; live page with extracted snippets is stamped EVIDENCE_BACKED', () => {
+    // 1. Database record: must receive GENERAL_GUIDANCE_UNVERIFIED
+    const dbOpp = validateDatabaseRecordThroughGate({
+      id: 'db_eligibility_test',
+      title: 'Software Internship',
+      eligibleCountries: ['Nigeria'],
+      degreeLevel: ['undergraduate'],
+      applyUrl: 'https://example.com/apply',
+    });
+    assert.strictEqual(dbOpp.eligibilityEvidence.status, 'GENERAL_GUIDANCE_UNVERIFIED');
+    assert.ok(dbOpp.eligibilityEvidence.guidanceNotice.includes('UNVERIFIED GENERAL GUIDANCE'));
+
+    // 2. Live opportunity with full extracted evidence snippets
+    const liveCandidate = {
+      id: 'live_eligibility_test',
+      title: 'Remote Software Engineer Intern (Winter 2027)',
+      url: 'https://boards.greenhouse.io/remoteinc/jobs/554433',
+    };
+    const fullSnippetDossier: VerifiedOpportunityDossier = {
+      rawUrl: liveCandidate.url,
+      canonicalUrl: liveCandidate.url,
+      provenance: 'LIVE_WEB',
+      sourceDomain: 'boards.greenhouse.io',
+      sourceAuthenticityTier: 'TIER_1_5_AUTHORITATIVE_ATS',
+      isAuthenticSource: true,
+      opportunityTitle: 'Remote Software Engineer Intern (Winter 2027)',
+      isSpecificOpportunity: true,
+      lifecycleStatus: 'CONFIRMED_OPEN',
+      statusConfidence: 'HIGH_CONFIDENCE',
+      statusEvidence: {
+        claim: 'Active apply action',
+        evidenceSnippet: 'Submit Application Form',
+        sourceUrl: liveCandidate.url,
+      },
+      deadlineConfidence: 'UNCONFIRMED',
+      isExplicitlyRolling: false,
+      startDateConfidence: 'CONFIRMED',
+      startDateEvidence: {
+        claim: 'Programme start date',
+        evidenceSnippet: 'Starting date: January 2027',
+        sourceUrl: liveCandidate.url,
+      },
+      programmeStartDate: 'January 2027',
+      degreeLevels: ['bachelors'],
+      degreeEvidence: {
+        claim: 'Degree level',
+        evidenceSnippet: 'Must be currently enrolled in an undergraduate degree program in Computer Science',
+        sourceUrl: liveCandidate.url,
+      },
+      eligibleNationalities: ['Global'],
+      nationalityEvidence: {
+        claim: 'Nationality',
+        evidenceSnippet: 'Open to candidates worldwide including international applicants',
+        sourceUrl: liveCandidate.url,
+      },
+      remoteArrangementEvidence: {
+        claim: 'Remote format',
+        evidenceSnippet: 'This is a 100% remote internship open to developers globally',
+        sourceUrl: liveCandidate.url,
+      },
+      workAuthEvidence: {
+        claim: 'Work authorization',
+        evidenceSnippet: 'No visa sponsorship is required as this position is entirely remote contractor-based',
+        sourceUrl: liveCandidate.url,
+      },
+      durationEvidence: {
+        claim: 'Duration',
+        evidenceSnippet: 'Duration: 12 weeks full-time',
+        sourceUrl: liveCandidate.url,
+      },
+      isNigerianUndergradEligible: true,
+      eligibilityConfidence: 'CONFIRMED',
+      fundingConfidence: 'UNCONFIRMED',
+      verifiedAt: new Date().toISOString(),
+      verificationNotes: ['Fully verified ATS job posting'],
+    };
+
+    const gateLive = validateLiveDiscoveryThroughGate(liveCandidate, fullSnippetDossier);
+    assert.strictEqual(gateLive.eligibilityEvidence.status, 'EVIDENCE_BACKED');
+    assert.strictEqual(gateLive.eligibilityEvidence.remoteArrangementSnippet, 'This is a 100% remote internship open to developers globally');
+    assert.strictEqual(gateLive.eligibilityEvidence.degreeEvidenceSnippet, 'Must be currently enrolled in an undergraduate degree program in Computer Science');
+    assert.strictEqual(gateLive.eligibilityEvidence.nationalityEvidenceSnippet, 'Open to candidates worldwide including international applicants');
+    assert.strictEqual(gateLive.eligibilityEvidence.workAuthSnippet, 'No visa sponsorship is required as this position is entirely remote contractor-based');
+    assert.strictEqual(gateLive.eligibilityEvidence.durationSnippet, 'Duration: 12 weeks full-time');
+    assert.strictEqual(gateLive.eligibilityEvidence.startDateSnippet, 'Starting date: January 2027');
   });
 });

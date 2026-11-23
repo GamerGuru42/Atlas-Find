@@ -12,7 +12,7 @@ import { researchOpportunityBackground } from './researchAgent.ts';
 import { generateApplicationStrategy } from './applicationStrategistAgent.ts';
 import { reviewApplicationDraft } from './writingAssistantAgent.ts';
 import { assessOpportunityDeadlineHealth } from './monitoringAgent.ts';
-import type { CandidateProfile } from '../matching/engine.ts';
+import type { CandidateProfile, EvaluatedOpportunity } from '../matching/engine.ts';
 import type { GateVerifiedOpportunity, ProvenanceClassification } from '../search/verificationGate.ts';
 
 export type UserIntent =
@@ -182,7 +182,7 @@ export function classifyIntent(prompt: string, history: MessageHistoryItem[] = [
 export interface OrchestrationContext {
   userName?: string;
   profile?: CandidateProfile;
-  verifiedOpportunities: (GateVerifiedOpportunity | any)[];
+  verifiedOpportunities: (EvaluatedOpportunity | GateVerifiedOpportunity | any)[];
   liveSearchConfigured?: boolean;
   liveSearchStatus?: 'ACTIVE' | 'LIVE_SEARCH_UNAVAILABLE' | 'FAILED' | 'TIMEOUT';
 }
@@ -244,13 +244,14 @@ export function buildAgentInstructionPrompt(
     case 'ELIGIBILITY_CHECK':
       intentDirective = `CURRENT INTENT: ELIGIBILITY EVALUATION
 - The user is asking about eligibility or suitability (e.g. "Which of these would be suitable for a Nigerian undergraduate?").
-- Evaluate the candidate's profile and nationality against the specific opportunities already discussed in the conversation or present in the grounded context.
-- For Nigerian undergraduates:
-  * Check degree level (bachelor's / undergraduate student).
-  * Check geographic eligibility (does the programme accept Nigerian or international students, or is it US/EU domestic only?).
-  * Check work authorization / visa sponsorship: if a programme explicitly requires existing US/local work authorization without sponsorship, note that it is unsuitable for an international student residing in Nigeria.
-  * Clearly cite the factual requirement or restriction from the opportunity data.
-- NEVER assume or hallucinate eligibility; if eligibility is unconfirmed or unspecified, state that transparently.`;
+- STRICT EVIDENCE ENFORCEMENT ON ELIGIBILITY CLAIMS:
+  * You MUST NOT present unsupported factual claims about nationality eligibility, degree-level eligibility, geographic restrictions, remote or onsite arrangements, work authorization, visa requirements, programme start dates, or duration.
+  * For opportunities with eligibility status "EVIDENCE_BACKED": cite the exact requirement supported by the extracted source evidence snippet.
+  * For opportunities with eligibility status "GENERAL_GUIDANCE_UNVERIFIED" (including ALL DATABASE_ARCHIVAL records):
+    - You MUST explicitly identify all requirements, degree levels, visa/work authorization rules, remote/onsite status, start dates, and durations as UNVERIFIED GENERAL GUIDANCE from historical catalog records, NOT confirmed facts for the current cycle.
+    - Explicitly state: "Based on general guidance from past catalog records (unverified for the current cycle)..."
+    - Emphasize to the user that they must verify work authorization, visa sponsorship policies, and remote arrangements directly on the official portal before applying.
+  * NEVER state or imply that visa sponsorship is or is not provided, or that remote work is guaranteed from Nigeria, unless supported by explicit extracted source evidence.`;
       break;
 
     case 'RESEARCH':
@@ -265,7 +266,11 @@ export function buildAgentInstructionPrompt(
       intentDirective = `CURRENT INTENT: APPLICATION STATUS & DEADLINE COMPARISON
 - The user is asking about application status or deadlines (e.g. "Which ones are still accepting applications?", "Compare the deadlines").
 - Maintain deep context: evaluate the specific opportunities already introduced in the conversation.
-- For each opportunity, clearly report its current application status (CONFIRMED_OPEN, UPCOMING, or CONFIRMED_CLOSED) and its deadline.
+- STRICT LIFECYCLE SEPARATION RULES:
+  * [HISTORICAL_CYCLE_CLOSED]: The catalog deadline for a past cycle has passed. This ONLY reflects an earlier catalog cycle and DOES NOT establish that the current or upcoming cycle is closed. You MUST explain that while the historical catalog deadline has passed, the current/upcoming cycle status is UNVERIFIED, and you must NOT claim the upcoming cycle is closed. Direct the user to the official portal to check whether a new cycle has opened.
+  * [CONFIRMED_CURRENTLY_CLOSED]: The live organizer page was checked and explicitly confirms that applications for the current cycle are closed.
+  * [CONFIRMED_OPEN]: Verified on live organizer page with an active application form.
+  * [UNCONFIRMED_STATUS]: The current application status has not been confirmed on live pages.
 - Timeline reality for January 2027 start dates:
   * Explain that for January 2027 start dates, corporate recruiting cycles typically closed in Autumn 2026, though rolling intakes or next-cycle openings may still be active.
   * When comparing deadlines, list the exact closing dates side-by-side or state that a deadline is UNCONFIRMED / rolling where applicable.
@@ -292,14 +297,13 @@ export function buildAgentInstructionPrompt(
   const oppSummary =
     context.verifiedOpportunities && context.verifiedOpportunities.length > 0
       ? `\nGROUNDED VERIFIED OPPORTUNITIES IN DATABASE (${context.verifiedOpportunities.length} available):\n` +
-        context.verifiedOpportunities
-          .map(
-            (o) =>
-              `- [PROVENANCE: ${o.provenance || 'DATABASE_ARCHIVAL'}] ID: ${o.id} | ${o.title} | Sponsor: ${o.sponsor} | Backend Status: ${o.displayStatus || o.lifecycleStatus || 'UNCONFIRMED_STATUS'} | Deadline: ${
-                o.deadline || 'Unconfirmed'
-              } | Apply URL: ${o.applyUrl || 'N/A'} | Source: ${o.sourceDomain || 'Official'} (${o.sourceAuthenticityTier || 'TIER_3_AGGREGATOR'}) | Officially Verified: ${o.isOfficiallyVerified ? 'YES (Live Evidence Backed)' : 'NO (Unverified / Archival)'}${o.archivalNotice ? ` | Notice: ${o.archivalNotice}` : ''}`
-          )
-          .join('\n')
+      context.verifiedOpportunities
+        .map(
+          (o) =>
+            `- [PROVENANCE: ${o.provenance || 'DATABASE_ARCHIVAL'}] ID: ${o.id} | ${o.title} | Sponsor: ${o.sponsor} | Backend Status: ${o.displayStatus || o.lifecycleStatus || 'UNCONFIRMED_STATUS'} (Lifecycle: ${o.lifecycleStatus}) | Deadline: ${o.deadline || 'Unconfirmed'
+            } | Apply URL: ${o.applyUrl || 'N/A'} | Source: ${o.sourceDomain || 'Official'} (${o.sourceAuthenticityTier || 'TIER_3_AGGREGATOR'}) | Officially Verified: ${o.isOfficiallyVerified ? 'YES (Live Evidence Backed)' : 'NO (Unverified / Archival)'} | Eligibility Evidence: ${o.eligibilityEvidence?.status || 'GENERAL_GUIDANCE_UNVERIFIED'}${o.eligibilityEvidence?.guidanceNotice ? ` [${o.eligibilityEvidence.guidanceNotice}]` : ''}${o.archivalNotice ? ` | Notice: ${o.archivalNotice}` : ''}`
+        )
+        .join('\n')
       : '';
 
   const isLiveSearchUnavailable = context.liveSearchStatus === 'LIVE_SEARCH_UNAVAILABLE' || context.liveSearchConfigured === false;

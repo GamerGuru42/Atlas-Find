@@ -8,15 +8,17 @@
  *    - UNVERIFIED: General homepage, portal root, or unconfirmed external listing.
  *    - LIVE_SEARCH_UNAVAILABLE: Search provider unavailable/unconfigured; no live search performed.
  *
- * 2. Backend-Enforced Verification Gate:
- *    - The backend, NOT the language model, decides which opportunities are verified or open.
- *    - An opportunity can ONLY receive OFFICIALLY_VERIFIED or CONFIRMED_OPEN if a valid
- *      dossier exists with authentic source tier, specific opportunity confirmation,
- *      and raw extracted evidence snippets for status and deadline.
- *    - Never treat existing database verificationStatus: "verified" as current proof.
- *    - If the source does not establish a deadline, retain UNCONFIRMED.
- *    - A general homepage (e.g. root domain) cannot verify a specific opportunity cycle.
- *    - Officially closed opportunities cannot appear as active open recommendations.
+ * 2. Unambiguous Separation of Historical vs Current Closure:
+ *    - HISTORICAL_CYCLE_CLOSED: Catalog deadline from a past intake has passed.
+ *      CRITICAL: A past catalog deadline NEVER establishes that a current or upcoming intake is closed.
+ *    - CONFIRMED_CURRENTLY_CLOSED: Live organizer page explicitly inspected and confirms applications are closed.
+ *    - CONFIRMED_OPEN: Live organizer page verified with active application form/apply action.
+ *    - UNCONFIRMED_STATUS: Current application status cannot be verified from live page or is unverified archival.
+ *
+ * 3. Evidence Enforcement for Eligibility & Work Arrangements:
+ *    - Backend prohibits unsupported claims regarding nationality, degree level, geographic restrictions,
+ *      remote/onsite format, work authorization, visa sponsorship, start date, and duration.
+ *    - Sourced either via EVIDENCE_BACKED snippets or explicitly stamped GENERAL_GUIDANCE_UNVERIFIED.
  */
 
 import type { VerifiedOpportunityDossier, SourceAuthenticityTier } from './liveVerifier.ts';
@@ -28,6 +30,28 @@ export type ProvenanceClassification =
   | 'UNVERIFIED'
   | 'LIVE_SEARCH_UNAVAILABLE';
 
+export type GateLifecycleStatus =
+  | 'HISTORICAL_CYCLE_CLOSED'
+  | 'CONFIRMED_CURRENTLY_CLOSED'
+  | 'CONFIRMED_OPEN'
+  | 'CLOSING_SOON'
+  | 'APPLICATIONS_UPCOMING'
+  | 'UNCONFIRMED_STATUS';
+
+export type EligibilityEvidenceStatus = 'EVIDENCE_BACKED' | 'GENERAL_GUIDANCE_UNVERIFIED';
+
+export interface EligibilityEvidenceDossier {
+  status: EligibilityEvidenceStatus;
+  nationalityEvidenceSnippet?: string;
+  degreeEvidenceSnippet?: string;
+  geographicEvidenceSnippet?: string;
+  remoteArrangementSnippet?: string;
+  workAuthSnippet?: string;
+  durationSnippet?: string;
+  startDateSnippet?: string;
+  guidanceNotice: string;
+}
+
 export interface GateVerifiedOpportunity {
   id: string;
   title: string;
@@ -35,7 +59,7 @@ export interface GateVerifiedOpportunity {
   type: string;
   provenance: ProvenanceClassification;
   isOfficiallyVerified: boolean;
-  lifecycleStatus: 'CONFIRMED_OPEN' | 'CLOSING_SOON' | 'APPLICATIONS_UPCOMING' | 'CONFIRMED_CLOSED' | 'UNCONFIRMED_STATUS';
+  lifecycleStatus: GateLifecycleStatus;
   displayStatus: string;
   deadline: string;
   deadlineConfidence: 'CONFIRMED' | 'HIGH_CONFIDENCE' | 'MODERATE' | 'UNCONFIRMED';
@@ -56,6 +80,7 @@ export interface GateVerifiedOpportunity {
   archivalNotice?: string;
   description?: string;
   eligibilityNotes?: string;
+  eligibilityEvidence: EligibilityEvidenceDossier;
 }
 
 /**
@@ -63,6 +88,10 @@ export interface GateVerifiedOpportunity {
  * Stamping rule: Database records are ALWAYS classified as DATABASE_ARCHIVAL.
  * They are NEVER considered OFFICIALLY_VERIFIED or CONFIRMED_OPEN for current cycles,
  * regardless of what is stored in the database verificationStatus column.
+ *
+ * Historical vs Current Closure rule:
+ * A past deadline in the database is stamped HISTORICAL_CYCLE_CLOSED.
+ * It NEVER establishes that a current or upcoming cycle is closed.
  */
 export function validateDatabaseRecordThroughGate(dbOpp: any): GateVerifiedOpportunity {
   const norm = normalizeOpportunityUrl(dbOpp.applyUrl || dbOpp.sourceUrl || 'https://unknown.portal');
@@ -74,6 +103,21 @@ export function validateDatabaseRecordThroughGate(dbOpp: any): GateVerifiedOppor
   const rawDeadline = dbOpp.deadline ? new Date(dbOpp.deadline) : null;
   const isPast = rawDeadline ? rawDeadline.getTime() < Date.now() : false;
 
+  const lifecycleStatus: GateLifecycleStatus = isPast ? 'HISTORICAL_CYCLE_CLOSED' : 'UNCONFIRMED_STATUS';
+  const displayStatus = isPast
+    ? 'Historical Cycle Closed (Current/Upcoming Cycle Unverified)'
+    : 'Archival Catalog (Current Cycle Unverified)';
+
+  const archivalNotice = isPast
+    ? 'The historical deadline in our catalog has passed. This ONLY reflects an earlier catalog cycle and does NOT establish that a current or upcoming intake is closed. Verify current cycle status directly on the official portal.'
+    : 'Retrieved from AtlasFind historical catalog. Current cycle application window and deadline have not been verified against live organizer pages.';
+
+  const eligibilityEvidence: EligibilityEvidenceDossier = {
+    status: 'GENERAL_GUIDANCE_UNVERIFIED',
+    guidanceNotice:
+      'UNVERIFIED GENERAL GUIDANCE: This criteria is sourced from historical catalog records. Nationality eligibility, degree requirements, geographic restrictions, remote arrangements, work authorization, visa terms, start date, and duration have NOT been verified against the current programme cycle. Must be explicitly presented to the user as unverified general guidance.',
+  };
+
   return {
     id: dbOpp.id,
     title: dbOpp.title,
@@ -81,8 +125,8 @@ export function validateDatabaseRecordThroughGate(dbOpp: any): GateVerifiedOppor
     type: dbOpp.type || 'INTERNSHIP',
     provenance: 'DATABASE_ARCHIVAL',
     isOfficiallyVerified: false, // REJECT: database seed is not proof of current cycle
-    lifecycleStatus: isPast ? 'CONFIRMED_CLOSED' : 'UNCONFIRMED_STATUS',
-    displayStatus: isPast ? 'Historical Record (Past Deadline)' : 'Archival Catalog (Current Cycle Unverified)',
+    lifecycleStatus,
+    displayStatus,
     deadline: rawDeadline
       ? `Unconfirmed (Historical Catalog Date: ${rawDeadline.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })})`
       : 'Unconfirmed',
@@ -97,9 +141,10 @@ export function validateDatabaseRecordThroughGate(dbOpp: any): GateVerifiedOppor
     disciplines: dbOpp.disciplines || [],
     degreeLevel: dbOpp.degreeLevel || [],
     isNigerianUndergradEligible: isNigerianEligible,
-    archivalNotice: 'Retrieved from AtlasFind historical catalog. Current cycle application window and deadline have not been verified against live organizer pages.',
+    archivalNotice,
     description: dbOpp.description || '',
     eligibilityNotes: dbOpp.eligibility || '',
+    eligibilityEvidence,
   };
 }
 
@@ -110,6 +155,7 @@ export function validateDatabaseRecordThroughGate(dbOpp: any): GateVerifiedOppor
  * - Must be a specific opportunity listing (not a generic homepage or index)
  * - Must have extracted DOM/JSON-LD evidence for status
  * - If claiming a deadline date, must have extracted evidence for that deadline date
+ * - Strictly separates CONFIRMED_CURRENTLY_CLOSED from historical closure
  */
 export function validateLiveDiscoveryThroughGate(
   candidate: {
@@ -124,6 +170,29 @@ export function validateLiveDiscoveryThroughGate(
   dossier: VerifiedOpportunityDossier
 ): GateVerifiedOpportunity {
   const norm = normalizeOpportunityUrl(candidate.url || dossier.canonicalUrl);
+
+  const hasLiveEligibilityEvidence = Boolean(
+    dossier.nationalityEvidence?.evidenceSnippet ||
+    dossier.degreeEvidence?.evidenceSnippet ||
+    dossier.remoteArrangementEvidence?.evidenceSnippet ||
+    dossier.workAuthEvidence?.evidenceSnippet ||
+    dossier.durationEvidence?.evidenceSnippet ||
+    dossier.startDateEvidence?.evidenceSnippet
+  );
+
+  const eligibilityEvidence: EligibilityEvidenceDossier = {
+    status: hasLiveEligibilityEvidence ? 'EVIDENCE_BACKED' : 'GENERAL_GUIDANCE_UNVERIFIED',
+    nationalityEvidenceSnippet: dossier.nationalityEvidence?.evidenceSnippet,
+    degreeEvidenceSnippet: dossier.degreeEvidence?.evidenceSnippet,
+    geographicEvidenceSnippet: dossier.geographicEvidence?.evidenceSnippet,
+    remoteArrangementSnippet: dossier.remoteArrangementEvidence?.evidenceSnippet,
+    workAuthSnippet: dossier.workAuthEvidence?.evidenceSnippet,
+    durationSnippet: dossier.durationEvidence?.evidenceSnippet,
+    startDateSnippet: dossier.startDateEvidence?.evidenceSnippet,
+    guidanceNotice: hasLiveEligibilityEvidence
+      ? 'EVIDENCE BACKED: Eligibility criteria, work authorization, and arrangements extracted directly from live organizer page.'
+      : 'UNVERIFIED GENERAL GUIDANCE: Live page does not state explicit eligibility, visa, or duration terms; present to user as general guidance requiring direct portal confirmation.',
+  };
 
   // 1. General homepage rejection: A general homepage cannot verify a specific opportunity cycle
   if (!dossier.isSpecificOpportunity) {
@@ -150,10 +219,14 @@ export function validateLiveDiscoveryThroughGate(
       isNigerianUndergradEligible: 'UNCONFIRMED',
       evidenceSnippet: dossier.verificationNotes.join('; '),
       description: candidate.content || '',
+      eligibilityEvidence: {
+        status: 'GENERAL_GUIDANCE_UNVERIFIED',
+        guidanceNotice: 'UNVERIFIED GENERAL GUIDANCE: Target URL is a general organization homepage or index; does not contain cycle-specific eligibility terms.',
+      },
     };
   }
 
-  // 2. Closed opportunity verification: Closed opportunities cannot be presented as open
+  // 2. Closed opportunity verification: CONFIRMED_CURRENTLY_CLOSED (from live page)
   if (dossier.lifecycleStatus === 'CONFIRMED_CLOSED') {
     return {
       id: candidate.id || `live_${Buffer.from(norm.canonicalUrl).toString('base64url').slice(0, 16)}`,
@@ -162,8 +235,8 @@ export function validateLiveDiscoveryThroughGate(
       type: candidate.type || 'INTERNSHIP',
       provenance: 'LIVE_VERIFIED',
       isOfficiallyVerified: true,
-      lifecycleStatus: 'CONFIRMED_CLOSED',
-      displayStatus: 'Confirmed Closed',
+      lifecycleStatus: 'CONFIRMED_CURRENTLY_CLOSED',
+      displayStatus: 'Confirmed Currently Closed (Verified on Live Page)',
       deadline: dossier.applicationDeadline || 'Closed',
       deadlineConfidence: dossier.deadlineConfidence,
       hasDeadlineEvidence: Boolean(dossier.deadlineEvidence?.evidenceSnippet),
@@ -176,9 +249,10 @@ export function validateLiveDiscoveryThroughGate(
       disciplines: [],
       degreeLevel: dossier.degreeLevels,
       isNigerianUndergradEligible: dossier.isNigerianUndergradEligible,
-      evidenceSnippet: dossier.statusEvidence?.evidenceSnippet || 'Page confirms applications are closed.',
+      evidenceSnippet: dossier.statusEvidence?.evidenceSnippet || 'Live page explicitly confirms applications are closed for this cycle.',
       deadlineEvidenceSnippet: dossier.deadlineEvidence?.evidenceSnippet,
       description: candidate.content || '',
+      eligibilityEvidence,
     };
   }
 
@@ -192,6 +266,20 @@ export function validateLiveDiscoveryThroughGate(
       ? dossier.applicationDeadline!
       : (dossier.isExplicitlyRolling ? 'Explicitly Rolling (Verified on Page)' : 'Unconfirmed');
 
+    const mappedStatus: GateLifecycleStatus =
+      dossier.lifecycleStatus === 'CONFIRMED_OPEN'
+        ? 'CONFIRMED_OPEN'
+        : dossier.lifecycleStatus === 'CLOSING_SOON'
+        ? 'CLOSING_SOON'
+        : 'APPLICATIONS_UPCOMING';
+
+    const mappedDisplay =
+      mappedStatus === 'CONFIRMED_OPEN'
+        ? 'Confirmed Open (Verified on Live Page)'
+        : mappedStatus === 'CLOSING_SOON'
+        ? 'Closing Soon (Verified on Live Page)'
+        : 'Applications Upcoming (Verified on Live Page)';
+
     return {
       id: candidate.id || `live_${Buffer.from(norm.canonicalUrl).toString('base64url').slice(0, 16)}`,
       title: dossier.opportunityTitle || candidate.title,
@@ -199,8 +287,8 @@ export function validateLiveDiscoveryThroughGate(
       type: candidate.type || 'INTERNSHIP',
       provenance: 'LIVE_VERIFIED',
       isOfficiallyVerified: true,
-      lifecycleStatus: dossier.lifecycleStatus,
-      displayStatus: dossier.lifecycleStatus === 'CONFIRMED_OPEN' ? 'Confirmed Open' : dossier.lifecycleStatus === 'CLOSING_SOON' ? 'Closing Soon' : 'Applications Upcoming',
+      lifecycleStatus: mappedStatus,
+      displayStatus: mappedDisplay,
       deadline: resolvedDeadline,
       deadlineConfidence: hasDeadlineEvidence ? dossier.deadlineConfidence : 'UNCONFIRMED',
       hasDeadlineEvidence,
@@ -218,6 +306,7 @@ export function validateLiveDiscoveryThroughGate(
       evidenceSnippet: dossier.statusEvidence?.evidenceSnippet,
       deadlineEvidenceSnippet: dossier.deadlineEvidence?.evidenceSnippet,
       description: candidate.content || '',
+      eligibilityEvidence,
     };
   }
 
@@ -245,6 +334,7 @@ export function validateLiveDiscoveryThroughGate(
     isNigerianUndergradEligible: dossier.isNigerianUndergradEligible,
     evidenceSnippet: dossier.verificationNotes.join('; '),
     description: candidate.content || '',
+    eligibilityEvidence,
   };
 }
 
@@ -269,9 +359,10 @@ export function sanitizeOpportunityOutput(
   applyUrl: string;
   provenance: ProvenanceClassification;
   isOfficiallyVerified: boolean;
-  lifecycleStatus: string;
+  lifecycleStatus: GateLifecycleStatus;
   displayStatus: string;
   archivalNotice?: string;
+  eligibilityEvidence?: EligibilityEvidenceDossier;
 } {
   const match = knownGateOpportunities.find(o => o.id === emittedOpp.id || o.applyUrl === emittedOpp.applyUrl);
 
@@ -287,6 +378,10 @@ export function sanitizeOpportunityOutput(
       lifecycleStatus: 'UNCONFIRMED_STATUS',
       displayStatus: 'Unverified',
       archivalNotice: 'Opportunity not verified through AtlasFind server verification gate.',
+      eligibilityEvidence: {
+        status: 'GENERAL_GUIDANCE_UNVERIFIED',
+        guidanceNotice: 'Unverified opportunity emitted by model without backend verification dossier.',
+      },
     };
   }
 
@@ -301,5 +396,6 @@ export function sanitizeOpportunityOutput(
     lifecycleStatus: match.lifecycleStatus,
     displayStatus: match.displayStatus,
     archivalNotice: match.archivalNotice,
+    eligibilityEvidence: match.eligibilityEvidence,
   };
 }

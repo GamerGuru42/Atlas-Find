@@ -74,6 +74,12 @@ export interface VerifiedOpportunityDossier {
   isNigerianUndergradEligible: boolean | 'UNCONFIRMED';
   eligibilityConfidence: VerificationConfidence;
   eligibilityEvidence?: VerificationEvidence;
+  nationalityEvidence?: VerificationEvidence;
+  degreeEvidence?: VerificationEvidence;
+  geographicEvidence?: VerificationEvidence;
+  remoteArrangementEvidence?: VerificationEvidence;
+  workAuthEvidence?: VerificationEvidence;
+  durationEvidence?: VerificationEvidence;
 
   isPaid?: boolean | null;
   fundingDetails?: string | null;
@@ -398,7 +404,17 @@ export function inspectPageContent(
     }
   }
 
-  // 5. Eligibility & Nigerian Undergraduate Assessment
+  // 5. Eligibility, Arrangements & Nigerian Undergraduate Assessment
+  // Degree level detection & snippet extraction
+  const degreeRegex = /(undergraduate|bachelor'?s(?:\s+degree)?|current student|pursuing a (?:bachelor|degree)|enrolled in|master'?s(?:\s+degree)?|msc|postgraduate|phd|doctoral)/i;
+  const degreeMatch = degreeRegex.exec(cleanBodyText);
+  if (degreeMatch) {
+    dossier.degreeEvidence = {
+      claim: `Degree level requirement: ${degreeMatch[0]}`,
+      evidenceSnippet: cleanBodyText.slice(Math.max(0, degreeMatch.index - 40), Math.min(cleanBodyText.length, degreeMatch.index + 80)),
+      sourceUrl: targetUrl,
+    };
+  }
   if (/undergraduate|bachelor|current student|pursuing a degree/i.test(lowerText)) {
     dossier.degreeLevels.push('bachelors');
   }
@@ -409,7 +425,49 @@ export function inspectPageContent(
     dossier.degreeLevels.push('phd');
   }
 
-  // Geographic eligibility
+  // Work Authorization & Visa Requirements extraction
+  const workAuthRegex = /(must be legally authorized to work|authorized to work in|eligible to work in|right to work in|work authorization|visa sponsorship|no visa sponsorship|sponsorship is not available|us citizens? only|eu citizens? only)/i;
+  const workAuthMatch = workAuthRegex.exec(cleanBodyText);
+  if (workAuthMatch) {
+    dossier.workAuthEvidence = {
+      claim: `Work authorization / visa terms: ${workAuthMatch[0]}`,
+      evidenceSnippet: cleanBodyText.slice(Math.max(0, workAuthMatch.index - 40), Math.min(cleanBodyText.length, workAuthMatch.index + 80)),
+      sourceUrl: targetUrl,
+    };
+  }
+
+  // Remote vs Onsite / Work Arrangement extraction
+  const remoteArrangementRegex = /(100% remote|fully remote|remote friendly|remote-first|work from home|virtual internship|hybrid role|hybrid work|onsite in|located in|in-person|office-based)/i;
+  const remoteMatch = remoteArrangementRegex.exec(cleanBodyText);
+  if (remoteMatch) {
+    dossier.remoteArrangementEvidence = {
+      claim: `Work arrangement: ${remoteMatch[0]}`,
+      evidenceSnippet: cleanBodyText.slice(Math.max(0, remoteMatch.index - 40), Math.min(cleanBodyText.length, remoteMatch.index + 80)),
+      sourceUrl: targetUrl,
+    };
+  }
+
+  // Programme Duration extraction
+  const durationRegex = /(duration[:\s]+(?:\d+\s*(?:weeks?|months?))|(?:\d+[- ](?:week|month))\s*(?:internship|programme|program|placement)|(?:10|12|16|20|22)\s*weeks?)/i;
+  const durationMatch = durationRegex.exec(cleanBodyText);
+  if (durationMatch) {
+    dossier.durationEvidence = {
+      claim: `Programme duration: ${durationMatch[0]}`,
+      evidenceSnippet: cleanBodyText.slice(Math.max(0, durationMatch.index - 40), Math.min(cleanBodyText.length, durationMatch.index + 80)),
+      sourceUrl: targetUrl,
+    };
+  }
+
+  // Geographic / Nationality eligibility extraction
+  const nationalityRegex = /(open to (?:all nationalities|international students|candidates worldwide)|worldwide|international applicants?|citizens of|residents of|nigeria|global applicant)/i;
+  const natMatch = nationalityRegex.exec(cleanBodyText);
+  if (natMatch) {
+    dossier.nationalityEvidence = {
+      claim: `Nationality / geographic scope: ${natMatch[0]}`,
+      evidenceSnippet: cleanBodyText.slice(Math.max(0, natMatch.index - 40), Math.min(cleanBodyText.length, natMatch.index + 80)),
+      sourceUrl: targetUrl,
+    };
+  }
   if (/nigeria/i.test(lowerText)) {
     dossier.eligibleNationalities.push('Nigeria');
   }
