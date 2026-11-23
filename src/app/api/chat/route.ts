@@ -272,19 +272,24 @@ export async function POST(req: Request) {
       if (shouldAttemptLiveSearch && isTavilyReady) {
         try {
           const liveQuery = buildLiveOpportunitySearchQuery(userPrompt);
+          console.log(`[Chat API Live Search] Executing live search for query: "${liveQuery}" (isTavilyReady: ${isTavilyReady})`);
           const liveRes = await executeLiveOpportunitySearch(liveQuery, {
             searchDepth: 'advanced',
-            maxResults: 4,
-            timeoutMs: 4000,
+            maxResults: 5,
+            timeoutMs: 8000,
           });
 
+          console.log(`[Chat API Live Search Result] Success: ${liveRes.success}, Provider: ${liveRes.provider}, Count: ${liveRes.results.length}, Reason: ${liveRes.reason || 'NONE'}, Error: ${liveRes.error || 'NONE'}`);
+
           if (liveRes.success && liveRes.results.length > 0) {
-            for (const item of liveRes.results.slice(0, 3)) {
+            for (const item of liveRes.results.slice(0, 4)) {
               const dedup = checkOpportunityDeduplication(item, formattedOpportunities);
+              console.log(`[Chat API Dedup] Item: "${item.title}" (${item.url}) -> ${dedup.classification}`);
               if (dedup.classification === 'DISTINCT_LIVE_OPPORTUNITY') {
                 try {
                   const dossier = await verifyOpportunityUrl(item.url, 'LIVE_WEB');
                   const gateOpp = validateLiveDiscoveryThroughGate(item, dossier);
+                  console.log(`[Chat API Verifier Gate] "${item.title}" -> Verified: ${gateOpp.isOfficiallyVerified}, Provenance: ${gateOpp.provenance}, Lifecycle: ${gateOpp.lifecycleStatus}`);
                   if (gateOpp.isOfficiallyVerified && gateOpp.provenance === 'LIVE_VERIFIED') {
                     liveOpportunities.push(gateOpp);
                   }

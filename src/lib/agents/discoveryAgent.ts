@@ -171,8 +171,10 @@ export function buildLiveOpportunitySearchQuery(
   }
 
   // 3. Timing / Intake constraints
-  if (text.includes('january 2027') || text.includes('jan 2027') || text.includes('winter 2027')) {
-    terms.push('"January 2027" OR "Winter 2027"');
+  if (text.includes('january 2027') || text.includes('jan 2027')) {
+    terms.push('"January 2027"');
+  } else if (text.includes('winter 2027')) {
+    terms.push('"Winter 2027"');
   } else if (text.includes('2027')) {
     terms.push('2027');
   }
@@ -186,8 +188,13 @@ export function buildLiveOpportunitySearchQuery(
     terms.push(`"${query.hostCountries[0]}"`);
   }
 
-  // 5. Authoritative hiring context
-  terms.push('(careers OR jobs OR apply OR "student opportunities")');
+  // 5. Undergraduate / student target
+  if (text.includes('undergraduate') || text.includes('bachelor') || text.includes('student')) {
+    terms.push('undergraduate');
+  }
+
+  // 6. Action keywords
+  terms.push('careers apply');
 
   return terms.join(' ');
 }
