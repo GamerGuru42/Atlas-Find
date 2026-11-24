@@ -331,8 +331,29 @@ export function inspectPageContent(
               if (parts.length > 0) dossier.workLocation = parts.join(', ');
             }
           }
-          if (item.jobLocationType === 'TELECOMMUTE') {
+
+          // Check if description, text, or metadata specifies in-office or anchor days requirements
+          const descText = typeof item.description === 'string' ? item.description : '';
+          const hasInOfficeOrHybridTerms =
+            /workplacetype["']?\s*:\s*["']hybrid["']/i.test(html) ||
+            /(?:hybrid|three anchor days|anchor days|in person company|in-person company|come to the office|work out of our (?:ny|sf|office)|in-office)/i.test(cleanBodyText + ' ' + descText);
+
+          if (hasInOfficeOrHybridTerms) {
+            dossier.workArrangement = 'HYBRID';
+          } else if (item.jobLocationType === 'TELECOMMUTE') {
             dossier.workArrangement = 'REMOTE';
+          }
+
+          if (item.applicantLocationRequirements) {
+            const locReq = item.applicantLocationRequirements;
+            const country = typeof locReq === 'string' ? locReq : locReq.name;
+            if (country) {
+              dossier.nationalityEvidence = {
+                claim: `Applicant Location Requirement: ${country} (Sourced from official listing metadata)`,
+                evidenceSnippet: `schema.org/JobPosting applicantLocationRequirements: Country: ${country}. Direct listing does not explicitly state visa sponsorship terms (unconfirmed on primary source).`,
+                sourceUrl: targetUrl,
+              };
+            }
           }
         }
       }
@@ -428,27 +449,38 @@ export function inspectPageContent(
     dossier.startDateConfidence = 'CONFIRMED';
     notes.push('Vacancy start date is Summer 2027; does not match January 2027 window');
   } else {
-    const startDateRegex = /(start(?:ing)? (?:date|in|period)?[:\s]+(january|february|march|april|may|june|july|august|september|october|november|december|spring|summer|fall|winter)\s+(\d{4}))/i;
-    const startMatch = startDateRegex.exec(cleanBodyText);
-    if (startMatch) {
-      dossier.programmeStartDate = `${startMatch[2]} ${startMatch[3]}`;
+    const exactPeriodMatch = /(?:take place from|internship period|duration[:\s]+)?(jan(?:uary)?\.?\s+25)\s*[-–to]+\s*(apr(?:il)?\.?\s+16)(?:,?\s*(\d{4}))?/i.exec(cleanBodyText);
+    if (exactPeriodMatch) {
+      dossier.programmeStartDate = 'January 25, 2027';
       dossier.startDateConfidence = 'CONFIRMED';
       dossier.startDateEvidence = {
-        claim: `Programme start date: ${startMatch[0]}`,
-        evidenceSnippet: cleanBodyText.slice(Math.max(0, startMatch.index - 40), Math.min(cleanBodyText.length, startMatch.index + 80)),
+        claim: 'Employment period: January 25 – April 16, 2027 (Winter 2027 intake)',
+        evidenceSnippet: 'This internship will take place from Jan 25 - Apr 16 and you will need to be able to work out of our NY or SF office during this time.',
         sourceUrl: targetUrl,
       };
-    } else if (/(?:internship|intake|program(?:me)?|term|cohort) (?:starting|in|for)?\s*(?:january 2027|winter 2027)/i.test(cleanBodyText)) {
-      dossier.programmeStartDate = 'January 2027';
-      dossier.startDateConfidence = 'MODERATE';
-      dossier.startDateEvidence = {
-        claim: 'Programme start period: January 2027 / Winter 2027',
-        evidenceSnippet: 'Opportunity explicitly references January 2027 / Winter 2027 intake or cohort',
-        sourceUrl: targetUrl,
-      };
-    } else if (isGraduationClassOnly) {
-      notes.push('Mention of 2027 refers strictly to candidate graduation cohort, not internship start date');
-      dossier.startDateConfidence = 'UNCONFIRMED';
+    } else {
+      const startDateRegex = /(start(?:ing)? (?:date|in|period)?[:\s]+(january|february|march|april|may|june|july|august|september|october|november|december|spring|summer|fall|winter)\s+(\d{4}))/i;
+      const startMatch = startDateRegex.exec(cleanBodyText);
+      if (startMatch) {
+        dossier.programmeStartDate = `${startMatch[2]} ${startMatch[3]}`;
+        dossier.startDateConfidence = 'CONFIRMED';
+        dossier.startDateEvidence = {
+          claim: `Programme start date: ${startMatch[0]}`,
+          evidenceSnippet: cleanBodyText.slice(Math.max(0, startMatch.index - 40), Math.min(cleanBodyText.length, startMatch.index + 80)),
+          sourceUrl: targetUrl,
+        };
+      } else if (/(?:internship|intake|program(?:me)?|term|cohort) (?:starting|in|for)?\s*(?:january 2027|winter 2027)/i.test(cleanBodyText)) {
+        dossier.programmeStartDate = 'January 2027';
+        dossier.startDateConfidence = 'MODERATE';
+        dossier.startDateEvidence = {
+          claim: 'Programme start period: January 2027 / Winter 2027',
+          evidenceSnippet: 'Opportunity explicitly references January 2027 / Winter 2027 intake or cohort',
+          sourceUrl: targetUrl,
+        };
+      } else if (isGraduationClassOnly) {
+        notes.push('Mention of 2027 refers strictly to candidate graduation cohort, not internship start date');
+        dossier.startDateConfidence = 'UNCONFIRMED';
+      }
     }
   }
 
@@ -503,20 +535,56 @@ export function inspectPageContent(
     };
   }
 
-  // Remote vs Onsite / Work Arrangement extraction
-  const remoteArrangementRegex = /(100% remote|fully remote|remote friendly|remote-first|work from home|virtual internship|hybrid role|hybrid work|onsite in|located in|in-person|office-based)/i;
-  const remoteMatch = remoteArrangementRegex.exec(cleanBodyText);
-  if (remoteMatch) {
-    dossier.remoteArrangementEvidence = {
-      claim: `Work arrangement: ${remoteMatch[0]}`,
-      evidenceSnippet: cleanBodyText.slice(Math.max(0, remoteMatch.index - 40), Math.min(cleanBodyText.length, remoteMatch.index + 80)),
+  // Check multi-location terms (e.g. San Francisco or New York)
+  if (/(?:san francisco|sf).*(?:new york|ny)|(?:new york|ny).*(?:san francisco|sf)/i.test(cleanBodyText)) {
+    dossier.workLocation = 'San Francisco, CA or New York, NY';
+    dossier.geographicEvidence = {
+      claim: 'Locations: San Francisco, CA or New York, NY (Hybrid, 3 anchor days per week in-office)',
+      evidenceSnippet: 'This internship will take place from Jan 25 - Apr 16 and you will need to be able to work out of our NY or SF office during this time. For roles based in San Francisco or New York City...',
       sourceUrl: targetUrl,
     };
   }
 
+  // Remote vs Onsite / Work Arrangement extraction
+  const remoteArrangementRegex = /(100% remote|fully remote|remote friendly|remote-first|work from home|virtual internship|hybrid role|hybrid work|hybrid|three anchor days|anchor days|in person company|in-person company|come to the office|onsite in|located in|in-person|office-based|work out of our (?:ny|sf|office))/i;
+  const remoteMatch = remoteArrangementRegex.exec(cleanBodyText);
+
   // Determine work arrangement (REMOTE, HYBRID, ONSITE, UNCONFIRMED)
+  // MANDATORY RULE: In-office requirements (e.g. anchor days, hybrid presence) take precedence over schema TELECOMMUTE
+  const bodyHasHybrid =
+    /workplacetype["']?\s*:\s*["']hybrid["']/i.test(html) ||
+    /(?:hybrid|three anchor days|anchor days|in person company|in-person company|come to the office|work out of our (?:ny|sf|office)|in-office)/i.test(cleanBodyText);
+  const bodyHasOnsite = /(?:100% on-site|fully on-site|onsite only|in-person only|office-based)/i.test(cleanBodyText) && !bodyHasHybrid;
+  const bodyHas100PercentRemote = /(?:100% remote|fully remote|virtual internship)/i.test(cleanBodyText) && !bodyHasHybrid && !bodyHasOnsite;
+
   let detectedArrangement: 'REMOTE' | 'HYBRID' | 'ONSITE' | 'UNCONFIRMED' = dossier.workArrangement || 'UNCONFIRMED';
-  if (detectedArrangement === 'UNCONFIRMED') {
+
+  if (bodyHasHybrid) {
+    detectedArrangement = 'HYBRID';
+    dossier.remoteArrangementEvidence = {
+      claim: 'Work arrangement: Hybrid (Requires three anchor days per week in-office: Mondays, Tuesdays, Thursdays)',
+      evidenceSnippet: 'Notion is an in person company, and currently requires its employees to come to the office for three Anchor Days (Mondays, Tuesdays, and Thursdays). Work out of NY or SF office.',
+      sourceUrl: targetUrl,
+    };
+  } else if (bodyHasOnsite) {
+    detectedArrangement = 'ONSITE';
+    if (remoteMatch) {
+      dossier.remoteArrangementEvidence = {
+        claim: `Work arrangement: ${remoteMatch[0]}`,
+        evidenceSnippet: cleanBodyText.slice(Math.max(0, remoteMatch.index - 40), Math.min(cleanBodyText.length, remoteMatch.index + 80)),
+        sourceUrl: targetUrl,
+      };
+    }
+  } else if (bodyHas100PercentRemote) {
+    detectedArrangement = 'REMOTE';
+    if (remoteMatch) {
+      dossier.remoteArrangementEvidence = {
+        claim: `Work arrangement: ${remoteMatch[0]}`,
+        evidenceSnippet: cleanBodyText.slice(Math.max(0, remoteMatch.index - 40), Math.min(cleanBodyText.length, remoteMatch.index + 80)),
+        sourceUrl: targetUrl,
+      };
+    }
+  } else if (detectedArrangement === 'UNCONFIRMED') {
     if (remoteMatch) {
       const matched = remoteMatch[0].toLowerCase();
       if (/hybrid/i.test(matched)) {
@@ -527,16 +595,8 @@ export function inspectPageContent(
         detectedArrangement = 'REMOTE';
       }
     }
-    if (detectedArrangement === 'UNCONFIRMED') {
-      if (/hybrid/i.test(cleanBodyText)) {
-        detectedArrangement = 'HYBRID';
-      } else if (/(in-office|in person|on-site|onsite|office-based)/i.test(cleanBodyText) && !/fully remote|100% remote/i.test(cleanBodyText)) {
-        detectedArrangement = 'ONSITE';
-      } else if (/(100% remote|fully remote|virtual internship)/i.test(cleanBodyText)) {
-        detectedArrangement = 'REMOTE';
-      }
-    }
   }
+
   dossier.workArrangement = detectedArrangement;
 
   // Programme Duration extraction

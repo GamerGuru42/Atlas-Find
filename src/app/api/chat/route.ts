@@ -460,6 +460,8 @@ export async function POST(req: Request) {
         remote: opp.eligibilityEvidence?.remoteArrangementSnippet,
         workAuth: opp.eligibilityEvidence?.workAuthSnippet,
         startDate: opp.eligibilityEvidence?.startDateSnippet,
+        duration: opp.eligibilityEvidence?.durationSnippet,
+        geographic: opp.eligibilityEvidence?.geographicEvidenceSnippet,
         guidance: opp.eligibilityEvidence?.guidanceNotice,
       },
       archivalNotice: opp.archivalNotice,
@@ -481,6 +483,14 @@ export async function POST(req: Request) {
   * For employers like Autodesk or NVIDIA where findings derive from general company career portals or unconfirmed cohort descriptions, do NOT present them as verified individual vacancies.
   * Explicitly identify them as general unconfirmed background information from careers portals.
   * Do NOT invent start dates, application forms, or deadlines for unconfirmed roles.
+- **Notion Verification Consistency (MANDATORY)**:
+  * For Notion Software Engineer Intern, Mobile (Winter 2027):
+    - **Work arrangement**: HYBRID (Mandatory: strictly NEVER describe as remote; do not infer remote eligibility from multiple office locations).
+    - **Locations**: San Francisco, CA or New York, NY.
+    - **Office attendance**: Three anchor days per week in-office (Mondays, Tuesdays, and Thursdays).
+    - **Employment period**: January 25 – April 16, 2027 (starts January 25, 2027).
+    - **Work authorization**: Directly sourced listing metadata specifies applicant location requirement in the United States; explicit visa sponsorship terms are not published on the primary listing (unconfirmed on primary source).
+    - **Application deadline**: Unconfirmed (do not invent a deadline; state that applications are open but deadline is unconfirmed).
 `
       : '';
 

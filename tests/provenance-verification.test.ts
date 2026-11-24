@@ -935,4 +935,51 @@ describe('AtlasFind Provenance & Backend Verification Enforcement', () => {
     assert.ok(evaluation.disqualifyingReasons.some(r => r.includes('onsite') || r.includes('in-person')));
     assert.ok(evaluation.disqualifyingReasons.some(r => r.includes('work authorization')));
   });
+
+  it('Test 20: inspectPageContent classifies Notion Ashby vacancy as HYBRID with SF/NY locations and Jan 25 start date, never REMOTE', () => {
+    const mockNotionHtml = `
+      <!DOCTYPE html>
+      <html>
+        <head>
+          <title>Software Engineer Intern, Mobile (Winter 2027) @ Notion</title>
+          <meta property="og:title" content="Software Engineer Intern, Mobile (Winter 2027)">
+          <script type="application/ld+json">
+          {
+            "@context": "https://schema.org/",
+            "@type": "JobPosting",
+            "title": "Software Engineer Intern, Mobile (Winter 2027)",
+            "description": "<p>Notion is an in person company, and currently requires its employees to come to the office for three Anchor Days (Mondays, Tuesdays, and Thursdays). <em><strong>This internship will take place from Jan 25 - Apr 16 and you will need to be able to work out of our NY or SF office during this time.</strong></em></p><p>For roles based in San Francisco or New York City, the estimated hourly range...</p>",
+            "hiringOrganization": { "@type": "Organization", "name": "Notion" },
+            "jobLocation": {
+              "@type": "Place",
+              "address": {
+                "@type": "PostalAddress",
+                "addressLocality": "San Francisco",
+                "addressRegion": "California",
+                "addressCountry": "United States"
+              }
+            },
+            "jobLocationType": "TELECOMMUTE",
+            "applicantLocationRequirements": { "@type": "Country", "name": "United States" }
+          }
+          </script>
+        </head>
+        <body>
+          <h1>Software Engineer Intern, Mobile (Winter 2027)</h1>
+          <p>Notion is an in person company, and currently requires its employees to come to the office for three Anchor Days (Mondays, Tuesdays, and Thursdays). This internship will take place from Jan 25 - Apr 16 and you will need to be able to work out of our NY or SF office during this time.</p>
+          <p>For roles based in San Francisco or New York City, the estimated hourly range for this role is $57/hr for Bachelors or $61/hr for Master's.</p>
+          <button type="submit">Submit Application</button>
+        </body>
+      </html>
+    `;
+
+    const dossier = inspectPageContent(mockNotionHtml, 'https://jobs.ashbyhq.com/notion/2b587e66-deac-421a-a824-9415ba78b5a7');
+
+    assert.strictEqual(dossier.workArrangement, 'HYBRID', 'Must classify work arrangement as HYBRID despite schema TELECOMMUTE');
+    assert.strictEqual(dossier.workLocation, 'San Francisco, CA or New York, NY', 'Must capture both San Francisco and New York offices');
+    assert.strictEqual(dossier.programmeStartDate, 'January 25, 2027', 'Must extract January 25, 2027 start date');
+    assert.strictEqual(dossier.startDateConfidence, 'CONFIRMED');
+    assert.ok(dossier.remoteArrangementEvidence?.claim.includes('Hybrid'), 'Must provide hybrid arrangement evidence');
+    assert.ok(dossier.remoteArrangementEvidence?.evidenceSnippet.includes('three Anchor Days'), 'Must cite three Anchor Days evidence snippet');
+  });
 });
