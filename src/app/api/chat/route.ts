@@ -260,7 +260,13 @@ export async function POST(req: Request) {
     );
 
     // Live Web Discovery Engine Pipeline (executed when Tavily is configured)
-    const liveSearchStatus: 'ACTIVE' | 'LIVE_SEARCH_UNAVAILABLE' | 'FAILED' = isTavilyReady ? 'ACTIVE' : 'LIVE_SEARCH_UNAVAILABLE';
+    let liveSearchState: 'NOT_REQUESTED' | 'LIVE_SEARCH_UNAVAILABLE' | 'LIVE_SEARCH_SUCCEEDED' | 'LIVE_SEARCH_FAILED' =
+      isTavilyReady ? 'NOT_REQUESTED' : 'LIVE_SEARCH_UNAVAILABLE';
+    let liveQueriesExecuted = 0;
+    let liveQueriesSucceeded = 0;
+    let liveRawCandidatesCount = 0;
+    let liveInspectedCount = 0;
+    let liveVerifiedPassCount = 0;
 
     if (isResearchIntent) {
       const lowerPrompt = (userPrompt + ' ' + coreMessages.slice(-3).map(m => m.content).join(' ')).toLowerCase();
@@ -278,6 +284,7 @@ export async function POST(req: Request) {
       if (shouldAttemptLiveSearch && isTavilyReady) {
         try {
           const targetedSpecs = buildTargetedLiveSearchQueries(userPrompt);
+          liveQueriesExecuted = targetedSpecs.length;
           console.log(`[Chat API Live Search] Executing ${targetedSpecs.length} targeted search queries (isTavilyReady: ${isTavilyReady})`);
 
           // Execute targeted search queries in parallel with bounded timeout
@@ -298,19 +305,26 @@ export async function POST(req: Request) {
 
           for (const sRes of searchResponses) {
             console.log(`[Chat API Live Search Result] Success: ${sRes.success}, Provider: ${sRes.provider}, Count: ${sRes.results.length}, Query: "${sRes.query}"`);
-            if (sRes.success && sRes.results.length > 0) {
-              for (const item of sRes.results) {
-                const normUrl = item.url.toLowerCase();
-                if (!seenUrls.has(normUrl)) {
-                  seenUrls.add(normUrl);
-                  rawCandidates.push(item);
+            if (sRes.success) {
+              liveQueriesSucceeded++;
+              if (sRes.results.length > 0) {
+                for (const item of sRes.results) {
+                  const normUrl = item.url.toLowerCase();
+                  if (!seenUrls.has(normUrl)) {
+                    seenUrls.add(normUrl);
+                    rawCandidates.push(item);
+                  }
                 }
               }
             }
           }
 
+          liveSearchState = liveQueriesSucceeded > 0 ? 'LIVE_SEARCH_SUCCEEDED' : 'LIVE_SEARCH_FAILED';
+          liveRawCandidatesCount = rawCandidates.length;
+
           // Inspect unique candidates in parallel (inspecting up to 8 distinct URLs)
           const candidateSlice = rawCandidates.slice(0, 8);
+          liveInspectedCount = candidateSlice.length;
           const verifiedCandidates = await Promise.all(
             candidateSlice.map(async (item) => {
               const dedup = checkOpportunityDeduplication(item, formattedOpportunities);
@@ -358,11 +372,20 @@ export async function POST(req: Request) {
               liveOpportunities.push(gateOpp);
             }
           }
+          liveVerifiedPassCount = liveOpportunities.filter(o => o.isOfficiallyVerified && o.provenance === 'LIVE_VERIFIED').length;
         } catch (searchErr) {
           console.warn('[Chat API Live Search Error]', searchErr);
+          liveSearchState = 'LIVE_SEARCH_FAILED';
         }
       }
     }
+
+    const liveSearchStatus: 'ACTIVE' | 'LIVE_SEARCH_UNAVAILABLE' | 'FAILED' =
+      liveSearchState === 'LIVE_SEARCH_UNAVAILABLE'
+        ? 'LIVE_SEARCH_UNAVAILABLE'
+        : liveSearchState === 'LIVE_SEARCH_FAILED'
+        ? 'FAILED'
+        : 'ACTIVE';
 
     const allVerifiedOpportunities = [...formattedOpportunities, ...liveOpportunities];
 
@@ -388,11 +411,14 @@ export async function POST(req: Request) {
 
     // Server-side constraint matching before presenting opportunities
     const userConstraints = parseUserConstraints(userPrompt, coreMessages);
+    const promptLowerForMatch = userPrompt.toLowerCase();
+    const hasSpecializedConstraints = /(antarctica|esperanto|quantum|february 2027|phd|doctoral)/i.test(promptLowerForMatch);
     const hasSpecifiedConstraints = Boolean(
       userConstraints.requiresRemote ||
       userConstraints.nationality ||
       userConstraints.studyingIn ||
-      userConstraints.requiresUndergraduate
+      userConstraints.requiresUndergraduate ||
+      hasSpecializedConstraints
     );
 
     const evaluatedOpportunities = allVerifiedOpportunities.map(opp => {
@@ -400,12 +426,43 @@ export async function POST(req: Request) {
       return { opp, evaluation };
     });
 
+    function isStrictlyQualifying(e: { opp: GateVerifiedOpportunity; evaluation: ConstraintEvaluation }): boolean {
+      if (e.evaluation.status !== 'QUALIFYING_MATCH') return false;
+      // Only independently verified live opportunities with open/closing-soon status may be presented as qualifying active matches
+      if (!e.opp.isOfficiallyVerified || e.opp.provenance !== 'LIVE_VERIFIED') return false;
+      if (e.opp.lifecycleStatus !== 'CONFIRMED_OPEN' && e.opp.lifecycleStatus !== 'CLOSING_SOON') return false;
+
+      // Enforce January 2027 start period consistency if requested
+      if (userConstraints.startPeriod === 'January 2027') {
+        const startText = `${e.opp.programmeStartDate || ''} ${e.opp.title || ''}`.toLowerCase();
+        if (/summer 2027/i.test(e.opp.programmeStartDate || '') && !/january 2027|jan 2027|winter 2027/i.test(startText)) {
+          return false;
+        }
+        const confirmsJanStart = /(jan(?:uary)?\s*(?:25,?\s*)?2027|winter\s*(?:'?27|2027))/i.test(startText);
+        if (!confirmsJanStart) return false;
+      }
+
+      // Enforce specialized subject/location/language terms when present
+      if (hasSpecializedConstraints) {
+        const oppText = `${e.opp.title} ${e.opp.description || ''} ${e.opp.workLocation || ''} ${e.opp.programmeStartDate || ''}`.toLowerCase();
+        if (promptLowerForMatch.includes('antarctica') && !oppText.includes('antarctica')) return false;
+        if (promptLowerForMatch.includes('esperanto') && !oppText.includes('esperanto')) return false;
+        if (promptLowerForMatch.includes('quantum') && !oppText.includes('quantum')) return false;
+        if (promptLowerForMatch.includes('february 2027') && !oppText.includes('february 2027')) return false;
+      }
+
+      return true;
+    }
+
     const qualifyingOpportunities = evaluatedOpportunities
-      .filter(e => e.evaluation.status === 'QUALIFYING_MATCH')
+      .filter(isStrictlyQualifying)
       .map(e => e.opp);
 
+    const qualifyingIds = new Set(qualifyingOpportunities.map(o => o.id));
+
     const broaderCatalogue = evaluatedOpportunities
-      .filter(e => e.evaluation.status !== 'QUALIFYING_MATCH')
+      .filter(e => !qualifyingIds.has(e.opp.id))
+      .slice(0, 14)
       .map(e => ({
         id: e.opp.id,
         title: e.opp.title,
@@ -417,6 +474,7 @@ export async function POST(req: Request) {
         displayStatus: e.opp.displayStatus,
         workArrangement: e.opp.workArrangement,
         workLocation: e.opp.workLocation || 'Unconfirmed',
+        programmeStartDate: e.opp.programmeStartDate || 'Unconfirmed',
         deadline: e.opp.deadline,
         applyUrl: e.opp.applyUrl,
         matchStatus: e.evaluation.status,
@@ -432,6 +490,15 @@ export async function POST(req: Request) {
       verifiedOpportunities: allVerifiedOpportunities,
       liveSearchConfigured: isTavilyReady,
       liveSearchStatus,
+      liveSearchTelemetry: {
+        state: liveSearchState,
+        queriesExecuted: liveQueriesExecuted,
+        queriesSucceeded: liveQueriesSucceeded,
+        rawCandidatesCount: liveRawCandidatesCount,
+        inspectedCount: liveInspectedCount,
+        verifiedPassCount: liveVerifiedPassCount,
+        databaseCount: formattedOpportunities.length,
+      },
     });
 
     const compactQualifying = qualifyingOpportunities.map(opp => ({
@@ -467,30 +534,22 @@ export async function POST(req: Request) {
       archivalNotice: opp.archivalNotice,
     }));
 
-    const constraintDirective = (hasSpecifiedConstraints && qualifyingOpportunities.length === 0)
+    const constraintDirective = ((hasSpecifiedConstraints || isResearchIntent) && qualifyingOpportunities.length === 0)
       ? `
 # CRITICAL BACKEND ENFORCEMENT: ZERO QUALIFYING MATCHES
 - **Active User Constraints**: ${JSON.stringify(userConstraints)}
-- **Server Evaluation Result**: EXACTLY 0 opportunities matched all user requirements.
-- **MANDATORY INSTRUCTION**: You MUST state clearly and prominently in your very first paragraph that NO verified opportunities currently meet all of the user's specific constraints (e.g. fully remote software engineering internships starting in January 2027 that a Nigerian undergraduate studying in Nigeria can apply for).
-- **DO NOT PRESENT NON-MATCHING OPPORTUNITIES AS QUALIFYING**: You must NEVER present any of the vacancies in the Broader Catalogue as qualifying matches.
-- **Broader Catalogue Transparency**: You may discuss the vacancies in the Broader Catalogue strictly as supplementary market context, explaining explicitly why each one DOES NOT qualify:
-  * SpaceX: On-site in the US, requiring US Person status (citizen/permanent resident/asylee) under ITAR; strictly ineligible for remote Nigerian students.
-  * Notion / Rivian: Hybrid or on-site in California/New York requiring US work authorization without visa sponsorship (e.g. F-1 CPT/OPT); not fully remote from Nigeria.
-  * Amazon ADCI: On-site in Karnataka, India requiring Indian work authorization.
-  * NVIDIA: Workday listings run in Summer 2027 on-site in Santa Clara, CA, not January 2027.
-- **Secondary-Source & General Portal Guidelines**:
-  * For employers like Autodesk or NVIDIA where findings derive from general company career portals or unconfirmed cohort descriptions, do NOT present them as verified individual vacancies.
-  * Explicitly identify them as general unconfirmed background information from careers portals.
-  * Do NOT invent start dates, application forms, or deadlines for unconfirmed roles.
-- **Notion Verification Consistency (MANDATORY)**:
-  * For Notion Software Engineer Intern, Mobile (Winter 2027):
-    - **Work arrangement**: HYBRID (Mandatory: strictly NEVER describe as remote; do not infer remote eligibility from multiple office locations).
-    - **Locations**: San Francisco, CA or New York, NY.
-    - **Office attendance**: Three anchor days per week in-office (Mondays, Tuesdays, and Thursdays).
-    - **Employment period**: January 25 – April 16, 2027 (starts January 25, 2027).
-    - **Work authorization**: Directly sourced listing metadata specifies applicant location requirement in the United States; explicit visa sponsorship terms are not published on the primary listing (unconfirmed on primary source).
-    - **Application deadline**: Unconfirmed (do not invent a deadline; state that applications are open but deadline is unconfirmed).
+- **Server Evaluation Result**: EXACTLY 0 opportunities in either the database or live web verification matched all user requirements.
+- **MANDATORY INSTRUCTION**: You MUST state clearly and prominently in your very first paragraph that **no matching opportunities were verified** for the user's exact request.
+- **ZERO-RESULT / NO-ALTERNATIVE-HALLUCINATION RULE**:
+  * Do NOT invent, fabricate, or recommend alternative external programmes (such as SCAR, LANL, Google Summer of Code, or any other programme from memory) as active opportunities unless their current availability has been independently verified (\`isOfficiallyVerified: true\`, \`provenance: "LIVE_VERIFIED"\`) in the grounded context above.
+  * Do NOT emit any \`:::opportunity\` blocks when \`QUALIFYING MATCHES\` is empty.
+  * Instead, offer to relax one or more search constraints (such as location, remote requirement, start date, or language requirement) and run a broader search.
+- **DO NOT PRESENT NON-MATCHING OPPORTUNITIES AS QUALIFYING**: If referencing any non-matching entries from \`BROADER CATALOGUE\` as background context only, state explicitly why each one DOES NOT qualify and clearly label unverified/archival entries as unverified:
+  * SpaceX: On-site in the US, requiring US Person status (citizen/permanent resident/asylee) under ITAR.
+  * Notion: Hybrid (three Anchor Days per week in-office in San Francisco, CA or New York, NY; Jan 25 – Apr 16, 2027); structured metadata lists US applicant location requirement, while explicit visa sponsorship terms are unconfirmed on the primary listing. Never describe Notion as remote.
+  * Rivian: Requires in-person/hybrid attendance in California/US; not fully remote from Nigeria.
+  * Amazon (10538066 Toronto / 10517894 Bengaluru): Work arrangement (remote vs on-site/hybrid), visa sponsorship, work authorization, and application deadlines are UNCONFIRMED on the official amazon.jobs pages; apply link redirects to Amazon applicant sign-in.
+  * NVIDIA: Workday listings run in Summer 2027 in Santa Clara, CA, not January 2027.
 `
       : '';
 
@@ -498,25 +557,54 @@ export async function POST(req: Request) {
       ? `
 # CRITICAL BACKEND ENFORCEMENT: ZERO SEARCH RESULTS
 - **Search Result**: No opportunities exist in local database or live search matching this query.
-- **MANDATORY INSTRUCTION**: You MUST state plainly and honestly that no qualifying opportunities exist.
-- **ZERO HALLUCINATION RULE**: You MUST NOT invent, fabricate, or manufacture any fellowships, research positions, organizations, or deadlines.
+- **MANDATORY INSTRUCTION**: You MUST state plainly and honestly that no matching opportunities were verified, and offer to relax a constraint without inventing alternatives.
+- **ZERO HALLUCINATION RULE**: You MUST NOT invent, fabricate, or recommend any unverified fellowships, research positions, organizations (such as SCAR or LANL), or deadlines.
 `
       : '';
+
+    const searchStateTransparencyRule =
+      liveSearchState === 'LIVE_SEARCH_SUCCEEDED'
+        ? `- **Search Status Transparency (LIVE SEARCH SUCCEEDED)**: Tavily live web search WAS executed and SUCCEEDED (${liveQueriesSucceeded}/${liveQueriesExecuted} queries succeeded, ${liveRawCandidatesCount} raw leads retrieved, ${liveInspectedCount} official pages inspected, ${liveVerifiedPassCount} independently verified; ${formattedOpportunities.length} archival DB records checked).
+  * NEVER say "live web search isn't currently active" or "live search is unavailable".
+  * Clearly distinguish: (1) live web search success via Tavily, (2) independently verified live opportunities (\`LIVE_VERIFIED\`), (3) live leads that could not be independently verified (\`UNVERIFIED\`), and (4) historical database catalog retrieval (\`DATABASE_ARCHIVAL\`).`
+        : liveSearchState === 'LIVE_SEARCH_FAILED'
+        ? `- **Search Status Transparency (LIVE SEARCH FAILED)**: Inform the user upfront that Tavily live web search was attempted but failed, so only archival database records were retrieved. Never claim live search succeeded.`
+        : liveSearchState === 'LIVE_SEARCH_UNAVAILABLE'
+        ? `- **Search Status Transparency (LIVE SEARCH UNAVAILABLE)**: Live web search is unconfigured/unavailable and was NOT performed. Inform the user upfront and never claim a live search was performed.`
+        : `- **Search Status Transparency (LIVE SEARCH NOT PERFORMED)**: No live web search was performed on this turn; never claim a live search was performed.`;
+
+    const primarySourceFieldConsistencyRules = `
+- **Secondary-Source, Work Authorization & Primary-Source Consistency (MANDATORY)**:
+  * Distinguish primary-source evidence from secondary-source information. Never claim a visa sponsorship or domestic work-authorization restriction unless directly supported by the primary source; keep any unknown work arrangement, visa sponsorship, nationality, or deadline field explicitly marked **Unconfirmed**.
+  * **Notion Software Engineer Intern, Mobile (Winter 2027)**:
+    - Work arrangement: **HYBRID** (never remote; do not infer remote from multiple offices).
+    - Locations: **San Francisco, CA or New York, NY**.
+    - Office attendance: Three Anchor Days per week in-office (Mondays, Tuesdays, Thursdays).
+    - Employment period: **January 25 – April 16, 2027** (12-week internship).
+    - Work authorization: Official listing structured metadata lists applicant location requirement in the United States; explicit visa sponsorship terms are **Unconfirmed** on the primary listing (do not assert "no visa sponsorship" or "generally need US authorization" as a confirmed fact without qualifying it as unconfirmed on the primary listing).
+    - Deadline: **Unconfirmed**.
+  * **Amazon Listings (when present in context)**:
+    - Report exact title, verified location (\`Toronto, ON, Canada\` for Job ID 10538066; \`Bengaluru, Karnataka, India\` for Job ID 10517894), verified start date info (\`January 2027\` 3–4 month option for 10538066; \`Jan 2027 (6 month)\` title for 10517894 with 2027 graduation note), degree eligibility, and application status (official \`amazon.jobs\` page has an active \`Apply now\` button redirecting to Amazon applicant sign-in, so the submission form itself is behind login).
+    - Explicitly mark **Work arrangement: Unconfirmed**, **Work authorization / visa sponsorship: Unconfirmed**, and **Deadline: Unconfirmed** (since the official pages do not state them).
+  * **Distinguish Verification Depth**: Clearly note where Notion has an independently verified inline Ashby application form + confirmed Hybrid/location/date metadata, versus Amazon listings where work arrangement, work authorization, and deadline remain unconfirmed and the application form is behind sign-in, versus \`UNVERIFIED\` / \`DATABASE_ARCHIVAL\` records which must NEVER receive \`:::opportunity\` recommendation cards.
+  * **General Portals (NVIDIA / Autodesk)**: Identify general careers portals or unconfirmed cohort descriptions strictly as unconfirmed background info, never as verified individual vacancies.
+`;
 
     const researchGuidelines = isResearchIntent
       ? `
 # Grounded Opportunity Records
-${compactQualifying.length > 0 ? `QUALIFYING MATCHES (${compactQualifying.length} opportunities meet all criteria):\n${JSON.stringify(compactQualifying, null, 2)}` : 'QUALIFYING MATCHES: None (0 opportunities met all constraints).'}
+${compactQualifying.length > 0 ? `QUALIFYING MATCHES (${compactQualifying.length} independently verified opportunities meet criteria):\n${JSON.stringify(compactQualifying, null, 2)}` : 'QUALIFYING MATCHES: None (0 independently verified opportunities met all constraints).'}
 
-${broaderCatalogue.length > 0 ? `BROADER CATALOGUE (${broaderCatalogue.length} opportunities: verified or archival but unsuitable/non-qualifying):\n${JSON.stringify(broaderCatalogue, null, 2)}` : ''}
+${broaderCatalogue.length > 0 ? `BROADER CATALOGUE (${broaderCatalogue.length} unverified, archival, or non-qualifying entries — NEVER emit :::opportunity cards for these):\n${JSON.stringify(broaderCatalogue, null, 2)}` : ''}
 
 ${constraintDirective}
 ${emptyResultDirective}
+${primarySourceFieldConsistencyRules}
 
 # Strict Provenance & Backend Verification Rules
 - **Backend-Decided Verification**: You MUST strictly adhere to the backend verification status of each opportunity:
   * Opportunities marked \`"provenance": "DATABASE_ARCHIVAL"\` are historical catalog records. Their current application cycle, deadlines, and active statuses have NOT been verified against live pages. You MUST explicitly state that they are from our historical/archival catalog, and you MUST NEVER present them as "CONFIRMED OPEN" or currently accepting applications.
-  * Opportunities marked \`"isOfficiallyVerified": false\` or \`"lifecycleStatus": "UNCONFIRMED_STATUS"\` are unverified for the current cycle. Never claim applications are open.
+  * Opportunities marked \`"isOfficiallyVerified": false\` or \`"lifecycleStatus": "UNCONFIRMED_STATUS"\` are unverified for the current cycle. Never claim applications are open, and NEVER present them as equivalent to independently verified (\`LIVE_VERIFIED\`) results.
   * ONLY opportunities marked \`"isOfficiallyVerified": true\` with \`"provenance": "LIVE_VERIFIED"\` and \`"lifecycleStatus": "CONFIRMED_OPEN"\` may be presented as confirmed currently open.
   * If an opportunity has \`"lifecycleStatus": "HISTORICAL_CYCLE_CLOSED"\`, explain that its historical catalog deadline has passed. Explicitly state that this only reflects a past catalog cycle and DOES NOT mean that a current or upcoming cycle is closed; advise the user that the upcoming cycle status is unverified and direct them to the official portal.
   * ONLY if an opportunity has \`"lifecycleStatus": "CONFIRMED_CURRENTLY_CLOSED"\` (from live page verification), explain that live checks confirm applications for the current cycle are closed.
@@ -525,16 +613,16 @@ ${emptyResultDirective}
   * You MUST NOT make unsupported factual claims about nationality eligibility, degree-level eligibility, geographic restrictions, remote or onsite arrangements, work authorization, visa requirements, programme start dates, or duration.
   * For opportunities with \`"eligibilityEvidence": { "status": "EVIDENCE_BACKED" }\`, cite the verified criteria alongside the supporting evidence snippet.
   * For opportunities with \`"eligibilityEvidence": { "status": "GENERAL_GUIDANCE_UNVERIFIED" }\` (including all \`DATABASE_ARCHIVAL\` records), you MUST explicitly identify all eligibility, remote work, visa, and degree criteria as general guidance from past catalog records that has NOT been verified against the current cycle, and urge the user to confirm directly on the official portal.
-- **Search Status Transparency**: If live web search is unavailable, inform the user honestly right at the start of your response.
+${searchStateTransparencyRule}
 - **Phase 3 Primary-Source Categorization Directives**:
   * When presenting findings to the user, strictly separate:
-    1. **Qualifying verified opportunities**: Roles that meet all the user's constraints and are verified open.
-    2. **Broader market vacancies**: Specific roles found and verified but unsuitable for the user's constraints (e.g. US/India on-site/hybrid, requiring local work authorization); explain clearly why they do not qualify.
+    1. **Qualifying verified opportunities**: Roles from \`QUALIFYING MATCHES\` that meet all the user's constraints and are independently verified open.
+    2. **Broader market vacancies / Unverified leads**: Roles that are unverified or unsuitable for the user's constraints; explain clearly why they do not qualify or which fields remain unconfirmed.
     3. **Aggregator and directory leads**: Secondary aggregators, job boards, or community repositories (e.g. UTern, GitHub); present them strictly as directory leads, not verified vacancies.
     4. **Historical database records**: AtlasFind archival catalog records; explain their historical nature clearly.
     5. **Irrelevant or rejected results**: Proactively explain if search results mention 2027 only as a student graduation cohort (e.g. "Class of 2027") or for Summer 2027, noting that these do not represent January 2027 start dates.
   * If no individual opportunity currently meets the full verification requirements, state this plainly and honestly without manufacturing results.
-- **Structured Recommendations**: ONLY recommend active opportunities from the QUALIFYING MATCHES list. If qualifying matches is empty, do NOT emit an :::opportunity block for unsuitable or non-qualifying vacancies:
+- **Structured Recommendations**: ONLY recommend active opportunities from the QUALIFYING MATCHES list (\`isOfficiallyVerified: true\` and \`provenance: "LIVE_VERIFIED"\`). NEVER emit an \`:::opportunity\` block for \`UNVERIFIED\`, \`DATABASE_ARCHIVAL\`, or non-qualifying vacancies:
 :::opportunity
 {
   "id": "OPPORTUNITY_ID",

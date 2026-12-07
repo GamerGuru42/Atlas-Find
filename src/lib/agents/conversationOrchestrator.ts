@@ -179,12 +179,29 @@ export function classifyIntent(prompt: string, history: MessageHistoryItem[] = [
   return 'GENERAL_CONVERSATION';
 }
 
+export type LiveSearchTelemetryState =
+  | 'NOT_REQUESTED'
+  | 'LIVE_SEARCH_UNAVAILABLE'
+  | 'LIVE_SEARCH_SUCCEEDED'
+  | 'LIVE_SEARCH_FAILED';
+
+export interface LiveSearchTelemetry {
+  state: LiveSearchTelemetryState;
+  queriesExecuted: number;
+  queriesSucceeded: number;
+  rawCandidatesCount: number;
+  inspectedCount: number;
+  verifiedPassCount: number;
+  databaseCount: number;
+}
+
 export interface OrchestrationContext {
   userName?: string;
   profile?: CandidateProfile;
   verifiedOpportunities: (EvaluatedOpportunity | GateVerifiedOpportunity | any)[];
   liveSearchConfigured?: boolean;
   liveSearchStatus?: 'ACTIVE' | 'LIVE_SEARCH_UNAVAILABLE' | 'FAILED' | 'TIMEOUT';
+  liveSearchTelemetry?: LiveSearchTelemetry;
 }
 
 export function buildAgentInstructionPrompt(
@@ -296,7 +313,7 @@ export function buildAgentInstructionPrompt(
 
   const oppSummary =
     context.verifiedOpportunities && context.verifiedOpportunities.length > 0
-      ? `\nGROUNDED VERIFIED OPPORTUNITIES IN DATABASE (${context.verifiedOpportunities.length} available):\n` +
+      ? `\nGROUNDED OPPORTUNITY CONTEXT (Database Catalog + Live Web Inspection — ${context.verifiedOpportunities.length} total records):\n` +
       context.verifiedOpportunities
         .map(
           (o) =>
@@ -306,7 +323,16 @@ export function buildAgentInstructionPrompt(
         .join('\n')
       : '';
 
-  const isLiveSearchUnavailable = context.liveSearchStatus === 'LIVE_SEARCH_UNAVAILABLE' || context.liveSearchConfigured === false;
+  const telemetry = context.liveSearchTelemetry;
+  const isLiveSearchUnavailable =
+    telemetry?.state === 'LIVE_SEARCH_UNAVAILABLE' ||
+    (!telemetry && (context.liveSearchStatus === 'LIVE_SEARCH_UNAVAILABLE' || context.liveSearchConfigured === false));
+  const isLiveSearchFailed =
+    telemetry?.state === 'LIVE_SEARCH_FAILED' ||
+    (!telemetry && context.liveSearchStatus === 'FAILED');
+  const isLiveSearchSucceeded =
+    telemetry?.state === 'LIVE_SEARCH_SUCCEEDED' ||
+    (!telemetry && !isLiveSearchUnavailable && !isLiveSearchFailed && context.liveSearchStatus === 'ACTIVE');
 
   const liveSearchDirective = isLiveSearchUnavailable
     ? `\nLIVE SEARCH STATUS: LIVE_SEARCH_UNAVAILABLE (Search API credentials not configured in this environment).
@@ -318,10 +344,21 @@ CRITICAL PROVENANCE & SEARCH LIMITATION RULES:
 4. Any opportunities presented from the list above are from AtlasFind's historical catalog ([PROVENANCE: DATABASE_ARCHIVAL]). Their current application windows and deadlines have NOT been verified against live organizer pages.
 5. You MUST NEVER present a historical database record as "CONFIRMED OPEN" or currently accepting applications.
 6. Clearly advise the user that current deadlines and cycle statuses are unconfirmed, recommend checking official portals directly, and offer to browse historical catalog entries or help them prepare application materials.`
-    : `\nLIVE SEARCH STATUS: ACTIVE.
-- Opportunities tagged with [PROVENANCE: LIVE_VERIFIED] have been fetched and confirmed against live organizer pages.
-- Opportunities tagged with [PROVENANCE: DATABASE_ARCHIVAL] are from our historical catalog and are unverified for the current cycle.
-- Opportunities tagged with [PROVENANCE: UNVERIFIED] could not be verified on live pages.`;
+    : isLiveSearchFailed
+    ? `\nLIVE SEARCH STATUS: LIVE_SEARCH_FAILED (Live Tavily web search was attempted but failed due to provider/network outage).
+CRITICAL SEARCH TRANSPARENCY RULES:
+1. Inform the user upfront that live web search encountered a temporary error, so results below reflect only AtlasFind's archival database records ([PROVENANCE: DATABASE_ARCHIVAL]).
+2. Do NOT claim that live web search succeeded or that database records are verified open for the current cycle.`
+    : isLiveSearchSucceeded
+    ? `\nLIVE SEARCH STATUS: LIVE_SEARCH_SUCCEEDED (${telemetry ? `${telemetry.queriesSucceeded}/${telemetry.queriesExecuted} live Tavily searches succeeded; ${telemetry.rawCandidatesCount} raw web leads retrieved; ${telemetry.inspectedCount} official pages inspected; ${telemetry.verifiedPassCount} independently verified; ${telemetry.databaseCount} archival database records checked` : 'Live Tavily search executed and succeeded'}).
+CRITICAL SEARCH TRANSPARENCY RULES:
+1. Live web search WAS executed via Tavily and SUCCEEDED. NEVER say "live web search isn't currently active" or "live search is unavailable".
+2. Clearly distinguish in your explanation:
+   - Opportunities tagged [PROVENANCE: LIVE_VERIFIED] (independently fetched and verified against official employer/ATS pages).
+   - Leads tagged [PROVENANCE: UNVERIFIED] (retrieved by live search, but independent verification could not confirm open status or specifics).
+   - Records tagged [PROVENANCE: DATABASE_ARCHIVAL] (historical catalog entries whose current cycle has NOT been verified).`
+    : `\nLIVE SEARCH STATUS: NOT_REQUESTED (Handled from existing verified context/database without triggering a new live web search).
+- NEVER claim that a live web search was performed when it was not.`;
 
   return `
 You are Atlas, the intelligent, perceptive AI research partner inside AtlasFind.
@@ -337,8 +374,8 @@ ${liveSearchDirective}
 OPERATIONAL DIRECTIVES:
 1. Do not ask for profile details (e.g. nationality, degree level, field of study) if they are already known from the conversation or profile above.
 2. Ground all factual opportunity claims in the verified opportunity context provided. Never invent fictional opportunities, fake application links, or imaginary deadlines.
-3. If no matching verified opportunity exists for an exact query (e.g. January 2027 internships in an uncommon discipline), state this truthfully and suggest verified adjacent pathways.
-4. When recommending opportunities, cite the exact sponsor, application deadline, and official apply URL from the verified context.
+3. If no matching verified opportunity exists for an exact query (e.g. January 2027 internships in an uncommon discipline or impossible constraint combinations), state plainly that no matching opportunities were verified, and offer to relax one or more constraints (such as location, remote format, start date, or language) WITHOUT inventing or recommending unverified alternative programmes (never name external programmes like SCAR or LANL unless verified in the grounded context).
+4. When recommending opportunities, cite the exact sponsor, application deadline, official apply URL, work arrangement, and location from the verified context—explicitly marking any unverified fields as Unconfirmed.
 5. In writing assistance, strictly adhere to academic integrity: offer constructive feedback, structure, and clarity, but NEVER ghostwrite.
 6. Preserve conversation context across all follow-up turns: when a user asks a follow-up question (such as "Which ones are still accepting applications?", "Show me the official application links", "Which of these would be suitable for a Nigerian undergraduate?", or "Compare the deadlines"), answer directly for the opportunities already under discussion without asking the user to repeat themselves or restarting the search.
 `;

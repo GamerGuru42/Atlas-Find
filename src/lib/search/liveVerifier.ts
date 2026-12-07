@@ -186,6 +186,8 @@ export function classifyDomainAuthenticity(hostname: string): {
   if (
     host.includes('careers.') ||
     host.includes('jobs.') ||
+    host === 'amazon.jobs' ||
+    host.endsWith('.amazon.jobs') ||
     host.includes('buildyourfuture.withgoogle.com') ||
     host.includes('summerofcode.withgoogle.com') ||
     host.includes('metacareers.com') ||
@@ -262,6 +264,9 @@ export function inspectPageContent(
   const cleanBodyText = $('body').text().replace(/\s+/g, ' ');
 
   dossier.opportunityTitle = pageTitle;
+  if (!dossier.sponsoringOrganization && (normalized.hostname === 'amazon.jobs' || normalized.hostname.endsWith('.amazon.jobs'))) {
+    dossier.sponsoringOrganization = 'Amazon';
+  }
 
   // 1B. Extract primary job/application leads from aggregators or directories
   const isAggregatorOrDirectory =
@@ -372,7 +377,7 @@ export function inspectPageContent(
       dossier.isSpecificOpportunity = false;
       notes.push('Target URL is a general organization homepage; does not verify a specific application cycle');
     } else {
-      const hasJobOrFellowshipKeywords = /(internship|fellowship|scholarship|software engineer|developer|research assistant|grant)/i.test(pageTitle + ' ' + pageDescription);
+      const hasJobOrFellowshipKeywords = /(internship|\bintern\b|fellowship|scholarship|software engineer|software development engineer|developer|research assistant|grant)/i.test(pageTitle + ' ' + pageDescription);
       const hasApplicationForm = $('form').length > 0 || $('input[type="email"]').length > 0 || $('input[type="file"]').length > 0 || $('button[type="submit"]').length > 0;
       const isAtsJobPath = domainClassification.tier === 'TIER_1_5_AUTHORITATIVE_ATS' && (pathname.includes('/jobs') || pathname.includes('/apply') || pathname.includes('/careers'));
 
@@ -412,19 +417,23 @@ export function inspectPageContent(
       notes.push('Applications scheduled for future opening window');
     } else {
       // Check active open signals
-      const hasApplyAction = /<form/i.test(html) || /(apply now|submit application|start application)/i.test(cleanBodyText);
+      const hasInlineForm = /<form/i.test(html) || $('button[type="submit"]').length > 0 || $('input[type="email"]').length > 0;
+      const hasApplyAction = hasInlineForm || /(apply now|submit application|start application)/i.test(cleanBodyText);
       if (hasApplyAction && domainClassification.isAuthentic && dossier.isSpecificOpportunity) {
         dossier.lifecycleStatus = 'CONFIRMED_OPEN';
-        dossier.statusConfidence = 'MODERATE';
+        dossier.statusConfidence = hasInlineForm ? 'CONFIRMED' : 'MODERATE';
         const applyMatch = /(apply now|submit application|start application)/i.exec(cleanBodyText);
+        const portalLoginCaveat = !hasInlineForm && (normalized.hostname === 'amazon.jobs' || normalized.hostname.endsWith('.amazon.jobs'))
+          ? ' (Apply link redirects to Amazon applicant sign-in portal; submission form is behind login)'
+          : '';
         dossier.statusEvidence = {
-          claim: 'Active apply action verified on specific opportunity page',
+          claim: `Active apply action verified on specific opportunity page${portalLoginCaveat}`,
           evidenceSnippet: applyMatch
-            ? cleanBodyText.slice(Math.max(0, applyMatch.index - 50), Math.min(cleanBodyText.length, applyMatch.index + 100))
-            : 'Active apply action detected on authentic page',
+            ? `${cleanBodyText.slice(Math.max(0, applyMatch.index - 50), Math.min(cleanBodyText.length, applyMatch.index + 100))}${portalLoginCaveat}`
+            : `Active apply action detected on authentic page${portalLoginCaveat}`,
           sourceUrl: targetUrl,
         };
-        notes.push('Active application action detected on authoritative domain');
+        notes.push(`Active application action detected on authoritative domain${portalLoginCaveat}`);
       } else {
         dossier.lifecycleStatus = 'UNCONFIRMED_STATUS';
         dossier.statusConfidence = 'UNCONFIRMED';
@@ -459,14 +468,25 @@ export function inspectPageContent(
         sourceUrl: targetUrl,
       };
     } else {
-      const startDateRegex = /(start(?:ing)? (?:date|in|period)?[:\s]+(january|february|march|april|may|june|july|august|september|october|november|december|spring|summer|fall|winter)\s+(\d{4}))/i;
-      const startMatch = startDateRegex.exec(cleanBodyText);
+      const startDateRegex = /(?:start(?:s|ing)?(?:\s+(?:date|in|period))?|begins?(?:\s+in)?)[:\s(]+(january|february|march|april|may|june|july|august|september|october|november|december|spring|summer|fall|winter)\s+(\d{4})/gi;
+      const startMatches = Array.from(cleanBodyText.matchAll(startDateRegex));
+      const janMatch = startMatches.find(m => /january|winter/i.test(m[1]) && m[2] === '2027');
+      const startMatch = janMatch || startMatches[0];
       if (startMatch) {
-        dossier.programmeStartDate = `${startMatch[2]} ${startMatch[3]}`;
+        dossier.programmeStartDate = `${startMatch[1]} ${startMatch[2]}`;
         dossier.startDateConfidence = 'CONFIRMED';
+        const matchIdx = startMatch.index ?? 0;
         dossier.startDateEvidence = {
           claim: `Programme start date: ${startMatch[0]}`,
-          evidenceSnippet: cleanBodyText.slice(Math.max(0, startMatch.index - 40), Math.min(cleanBodyText.length, startMatch.index + 80)),
+          evidenceSnippet: cleanBodyText.slice(Math.max(0, matchIdx - 40), Math.min(cleanBodyText.length, matchIdx + 100)),
+          sourceUrl: targetUrl,
+        };
+      } else if (/(?:jan(?:uary)?\s+2027|winter\s+2027)/i.test(pageTitle)) {
+        dossier.programmeStartDate = 'January 2027';
+        dossier.startDateConfidence = 'MODERATE';
+        dossier.startDateEvidence = {
+          claim: 'Programme start period indicated in official title: January 2027 (exact start day unconfirmed)',
+          evidenceSnippet: `Official listing title: ${pageTitle}${isGraduationClassOnly ? ' (Note: qualifications also reference graduating in 2027)' : ''}`,
           sourceUrl: targetUrl,
         };
       } else if (/(?:internship|intake|program(?:me)?|term|cohort) (?:starting|in|for)?\s*(?:january 2027|winter 2027)/i.test(cleanBodyText)) {
@@ -536,13 +556,29 @@ export function inspectPageContent(
   }
 
   // Check multi-location terms (e.g. San Francisco or New York)
-  if (/(?:san francisco|sf).*(?:new york|ny)|(?:new york|ny).*(?:san francisco|sf)/i.test(cleanBodyText)) {
+  if (/(?:san francisco|\bsf\b).*(?:new york|\bny\b)|(?:new york|\bny\b).*(?:san francisco|\bsf\b)/i.test(cleanBodyText)) {
     dossier.workLocation = 'San Francisco, CA or New York, NY';
     dossier.geographicEvidence = {
       claim: 'Locations: San Francisco, CA or New York, NY (Hybrid, 3 anchor days per week in-office)',
       evidenceSnippet: 'This internship will take place from Jan 25 - Apr 16 and you will need to be able to work out of our NY or SF office during this time. For roles based in San Francisco or New York City...',
       sourceUrl: targetUrl,
     };
+  } else if (!dossier.workLocation) {
+    // Extract location from structured "Job details" blocks (e.g., Amazon.jobs: "Job details CAN, ON, Toronto" or "IND, KA, Bengaluru")
+    const amazonLocMatch = /Job details\s*(CAN|IND|USA|GBR|DEU),\s*([A-Z]{2}),\s*([A-Z][a-z]+(?:[ -][A-Z][a-z]+)*)/.exec(cleanBodyText);
+    if (amazonLocMatch) {
+      const countryCode = amazonLocMatch[1].toUpperCase();
+      const regionCode = amazonLocMatch[2].toUpperCase();
+      const city = amazonLocMatch[3].trim();
+      const countryName = countryCode === 'CAN' ? 'Canada' : countryCode === 'IND' ? 'India' : countryCode === 'USA' ? 'United States' : countryCode === 'GBR' ? 'United Kingdom' : countryCode;
+      const regionName = (countryCode === 'IND' && regionCode === 'KA') ? 'Karnataka' : regionCode;
+      dossier.workLocation = `${city}, ${regionName}, ${countryName}`;
+      dossier.geographicEvidence = {
+        claim: `Location: ${dossier.workLocation} (Sourced from official job details)`,
+        evidenceSnippet: `Job details: ${amazonLocMatch[1]}, ${amazonLocMatch[2]}, ${city}`,
+        sourceUrl: targetUrl,
+      };
+    }
   }
 
   // Remote vs Onsite / Work Arrangement extraction

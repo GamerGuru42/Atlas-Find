@@ -259,7 +259,43 @@ test('Agent G (Orchestrator): Accurately routes user intents across 7 specializa
   });
 
   assert.ok(instruction.includes('European Space Agency Winter Internship 2027'));
-  assert.ok(instruction.includes('GROUNDED VERIFIED OPPORTUNITIES IN DATABASE'));
+  assert.ok(instruction.includes('GROUNDED OPPORTUNITY CONTEXT'));
+
+  // Search-state transparency tests
+  const liveSuccessPrompt = buildAgentInstructionPrompt('DISCOVERY', {
+    verifiedOpportunities: [],
+    liveSearchConfigured: true,
+    liveSearchStatus: 'ACTIVE',
+    liveSearchTelemetry: {
+      state: 'LIVE_SEARCH_SUCCEEDED',
+      queriesExecuted: 3,
+      queriesSucceeded: 3,
+      rawCandidatesCount: 12,
+      inspectedCount: 8,
+      verifiedPassCount: 1,
+      databaseCount: 20,
+    },
+  });
+  assert.ok(liveSuccessPrompt.includes('LIVE_SEARCH_SUCCEEDED'));
+  assert.ok(liveSuccessPrompt.includes('3/3 live Tavily searches succeeded'));
+  assert.ok(liveSuccessPrompt.includes('NEVER say "live web search isn\'t currently active"'));
+
+  const liveFailedPrompt = buildAgentInstructionPrompt('DISCOVERY', {
+    verifiedOpportunities: [],
+    liveSearchConfigured: true,
+    liveSearchStatus: 'FAILED',
+    liveSearchTelemetry: {
+      state: 'LIVE_SEARCH_FAILED',
+      queriesExecuted: 3,
+      queriesSucceeded: 0,
+      rawCandidatesCount: 0,
+      inspectedCount: 0,
+      verifiedPassCount: 0,
+      databaseCount: 20,
+    },
+  });
+  assert.ok(liveFailedPrompt.includes('LIVE_SEARCH_FAILED'));
+  assert.ok(liveFailedPrompt.includes('Do NOT claim that live web search succeeded'));
 });
 
 // 9. Cron Authorization Guard Tests

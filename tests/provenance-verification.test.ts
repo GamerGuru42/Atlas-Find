@@ -982,4 +982,63 @@ describe('AtlasFind Provenance & Backend Verification Enforcement', () => {
     assert.ok(dossier.remoteArrangementEvidence?.claim.includes('Hybrid'), 'Must provide hybrid arrangement evidence');
     assert.ok(dossier.remoteArrangementEvidence?.evidenceSnippet.includes('three Anchor Days'), 'Must cite three Anchor Days evidence snippet');
   });
+
+  it('Test 21: inspectPageContent accurately verifies Amazon.jobs listings while preserving unconfirmed arrangement/work-auth/deadline fields', () => {
+    const mockAmazonCanadaHtml = `
+      <!DOCTYPE html>
+      <html>
+        <head>
+          <title>ML Systems Software Development Engineer Intern, Annapurna Labs - 2027 - Job ID: 10538066 | Amazon.jobs</title>
+        </head>
+        <body>
+          <h1>ML Systems Software Development Engineer Intern, Annapurna Labs - 2027</h1>
+          <a id="apply-button" href="https://www.amazon.jobs/applicant/jobs/10538066/apply">Apply now</a>
+          <p>Internship Options - 12-16 month internship (starts May 2027) - 3-4 month internship (starts January 2027, May 2027, September 2027)</p>
+          <p>Basic Qualifications: Currently enrolled in a Bachelor's degree program or higher in Computer Science, Computer Engineering, Electrical Engineering, or a related field.</p>
+          <div>Job details</div><div>CAN, ON, Toronto</div><div>Software Development</div>
+        </body>
+      </html>
+    `;
+
+    const canadaDossier = inspectPageContent(
+      mockAmazonCanadaHtml,
+      'https://www.amazon.jobs/en/jobs/10538066/ml-systems-software-development-engineer-intern-annapurna-labs-2027'
+    );
+    assert.strictEqual(canadaDossier.isAuthenticSource, true);
+    assert.strictEqual(canadaDossier.sponsoringOrganization, 'Amazon');
+    assert.strictEqual(canadaDossier.workLocation, 'Toronto, ON, Canada');
+    assert.strictEqual(canadaDossier.programmeStartDate, 'January 2027');
+    assert.strictEqual(canadaDossier.workArrangement, 'UNCONFIRMED');
+    assert.strictEqual(canadaDossier.deadlineConfidence, 'UNCONFIRMED');
+    assert.strictEqual(canadaDossier.isNigerianUndergradEligible, 'UNCONFIRMED');
+    assert.ok(canadaDossier.statusEvidence?.claim.includes('behind login'));
+
+    const mockAmazonIndiaHtml = `
+      <!DOCTYPE html>
+      <html>
+        <head>
+          <title>Software Development Engineer Intern – Jan 2027 (6 month), Amazon University Talent Acquisition - Job ID: 10517894 | Amazon.jobs</title>
+        </head>
+        <body>
+          <h1>Software Development Engineer Intern – Jan 2027 (6 month), Amazon University Talent Acquisition</h1>
+          <a id="apply-button" href="https://www.amazon.jobs/applicant/jobs/10517894/apply">Apply now</a>
+          <p>This program is for students graduating in 2027. Currently enrolled in a Bachelor's degree or above in Computer Science, Computer Engineering, Data Science, Information Systems, or related STEM fields.</p>
+          <p>Your 22-24 weeks of internship includes mentorship.</p>
+          <div>Job details</div><div>IND, KA, Bengaluru</div><div>Administrative Support</div>
+        </body>
+      </html>
+    `;
+
+    const indiaDossier = inspectPageContent(
+      mockAmazonIndiaHtml,
+      'https://www.amazon.jobs/en/jobs/10517894/software-development-engineer-intern-jan-2027-6-month-amazon-university-talent-acquisition'
+    );
+    assert.strictEqual(indiaDossier.isAuthenticSource, true);
+    assert.strictEqual(indiaDossier.sponsoringOrganization, 'Amazon');
+    assert.strictEqual(indiaDossier.workLocation, 'Bengaluru, Karnataka, India');
+    assert.strictEqual(indiaDossier.programmeStartDate, 'January 2027');
+    assert.strictEqual(indiaDossier.workArrangement, 'UNCONFIRMED');
+    assert.strictEqual(indiaDossier.deadlineConfidence, 'UNCONFIRMED');
+    assert.strictEqual(indiaDossier.isNigerianUndergradEligible, 'UNCONFIRMED');
+  });
 });
